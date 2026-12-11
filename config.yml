@@ -1,0 +1,69 @@
+token: 
+url: "https://lichess.org/"
+
+engine:
+  dir: "./engines/"
+  name: "KittyEngineV5.exe"
+  working_dir: "./engines/"
+  debug: false
+  silence_stderr: false
+  engine_options:                  # Passed as --<key> <value> CLI flags to the UCI engine
+    type: nnue                     # Evaluation policy: nnue (default), hce, or noop
+  uci_options: {}                  # Optional UCI setoption pairs (e.g. Threads: 4)
+
+move_overhead: 140                 # Extra clock buffer (ms) subtracted from remaining time
+
+challenge:
+  concurrency: 2                   # Max simultaneous games
+  games_reserved_for_humans: 1     # Keep 1 slot open for human challengers
+  accept_bot: true                 # Overridden to false by start-human-matchmaking.cmd
+  only_bot: false
+  min_increment: 1                 # Require at least 1s increment
+  max_increment: 20
+  min_base: 0
+  max_base: 2700                   # Up to 45 minutes
+  bullet_requires_increment: true
+  max_simultaneous_games_per_user: 5
+  variants:
+    - standard
+  time_controls:
+    - bullet
+    - blitz
+    - rapid
+    - classical
+  modes:
+    - casual
+    - rated
+  bot_must_be_rated: true          # Incoming bot challenges must be rated
+  bot_rating_difference: 100       # Incoming bot ELO bound: [my_rating - 100, my_rating + 100]
+  human_has_no_elo_limit: true     # Humans accepted regardless of ELO or rated/casual
+
+greeting:
+  hello: "😼"
+  goodbye: "https://youtu.be/_AtlrpP-HEc"
+  hello_spectators: "Welcome senpai, please enjoy my game~"
+  goodbye_spectators: "Senpai, stop staring at me, meow~ https://youtu.be/_AtlrpP-HEc"
+
+chat:
+  expose_eval_to_opponent: false   # If true, opponents in player chat can also use !eval and !pv
+
+matchmaking:
+  allow_matchmaking: true          # Overridden to false by start-human-matchmaking.cmd
+  allow_during_games: true
+  challenge_variant: "standard"
+  challenge_timeout: 1             # Minutes between outgoing matchmaking seeks
+  challenge_mode: "rated"          # Always send rated matchmaking challenges
+  opponent_rating_difference: 100  # Outgoing bot ELO bound: [my_rating - 100, my_rating + 100]
+  speed_distribution:              # Percentage weights for outgoing matchmaking
+    bullet: 40
+    blitz: 40
+    rapid: 20
+
+puzzle:
+  movetime_ms: 1000                # Fixed search time per move (ms) in puzzle-only mode
+  angle: "mix"                     # Puzzle theme/angle (e.g. mix, endgame, mateIn2, crushing)
+  difficulty: "normal"             # easiest, easier, normal, harder, hardest
+  batch_size: 5                    # Puzzles fetched and submitted per batch (1..50)
+  rated: true                      # Submit rated puzzle results (false for unrated)
+  delay_ms: 1000                   # Delay between puzzles (ms)
+  engine_mode: "blitz"             # Passed as --mode <engine_mode> to KittyEngineV5
