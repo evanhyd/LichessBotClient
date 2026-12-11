@@ -96,7 +96,7 @@ impl UciEngine {
     }
 
     pub async fn spawn(cfg: &EngineConfig, speed: Option<&str>, tag: &str) -> Result<Self> {
-        let exe_path = PathBuf::from(&cfg.dir).join(&cfg.name);
+        let exe_path = PathBuf::from(&cfg.path);
         let exe_abs = std::fs::canonicalize(&exe_path)
             .with_context(|| format!("Engine binary not found at {}", exe_path.display()))?;
 
@@ -126,8 +126,8 @@ impl UciEngine {
             })
             .kill_on_drop(true);
 
-        if !cfg.working_dir.is_empty() {
-            cmd.current_dir(&cfg.working_dir);
+        if let Some(parent) = exe_abs.parent() {
+            cmd.current_dir(parent);
         }
 
         debug!("[{tag}] Spawning UCI engine: {} {:?}", exe_abs.display(), args);
@@ -168,13 +168,19 @@ impl UciEngine {
             });
         }
 
+        let default_name = exe_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&cfg.path)
+            .to_string();
+
         let mut engine = Self {
             child,
             stdin,
             stdout,
             debug: cfg.debug,
             tag: tag.to_string(),
-            name: cfg.name.clone(),
+            name: default_name,
         };
 
         engine.handshake(cfg).await?;

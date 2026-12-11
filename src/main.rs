@@ -182,8 +182,9 @@ async fn run_bot(config_path: &PathBuf, overrides: CliOverrides, puzzle_only: bo
     // Verify engine startup
     info!("Checking UCI engine configuration...");
     let test_engine = UciEngine::spawn(&cfg.engine, None, "startup-check").await?;
+    let engine_name = test_engine.engine_name().to_string();
     test_engine.quit().await;
-    info!("UCI engine OK ({})", cfg.engine.name);
+    info!("UCI engine OK ({engine_name})");
 
     // Verify Lichess API token & profile
     let api = LichessClient::new(&cfg.token, &cfg.url)?;

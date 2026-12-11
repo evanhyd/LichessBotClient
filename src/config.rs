@@ -69,11 +69,8 @@ impl Default for PuzzleConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct EngineConfig {
-    #[serde(default = "default_engine_dir")]
-    pub dir: String,
-    pub name: String,
-    #[serde(default)]
-    pub working_dir: String,
+    #[serde(default = "default_engine_path")]
+    pub path: String,
     #[serde(default)]
     pub debug: bool,
     #[serde(default)]
@@ -325,7 +322,9 @@ pub fn yaml_value_to_string(v: &serde_yaml::Value) -> String {
 }
 
 fn default_url() -> String { "https://lichess.org/".into() }
-fn default_engine_dir() -> String { "./engines/".into() }
+fn default_engine_path() -> String {
+    "C:/Users/evanh/works/software/cutechess/engines/KittyEngineV5/KittyEngineV5.exe".into()
+}
 fn default_move_overhead() -> u64 { 140 }
 fn default_concurrency() -> usize { 2 }
 fn default_reserved_humans() -> usize { 1 }

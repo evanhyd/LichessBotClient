@@ -2,9 +2,7 @@ token:
 url: "https://lichess.org/"
 
 engine:
-  dir: "./engines/"
-  name: "KittyEngineV5.exe"
-  working_dir: "./engines/"
+  path: "C:/Users/evanh/works/software/cutechess/engines/KittyEngineV5/KittyEngineV5.exe"
   debug: false
   silence_stderr: false
   engine_options:                  # Passed as --<key> <value> CLI flags to the UCI engine
@@ -60,10 +58,10 @@ matchmaking:
     rapid: 20
 
 puzzle:
-  movetime_ms: 1000                # Fixed search time per move (ms) in puzzle-only mode
+  movetime_ms: 2000                # Fixed search time per move (ms) in puzzle-only mode
   angle: "mix"                     # Puzzle theme/angle (e.g. mix, endgame, mateIn2, crushing)
   difficulty: "normal"             # easiest, easier, normal, harder, hardest
-  batch_size: 5                    # Puzzles fetched and submitted per batch (1..50)
+  batch_size: 1                    # Puzzles fetched and submitted per batch (1..50)
   rated: true                      # Submit rated puzzle results (false for unrated)
   delay_ms: 1000                   # Delay between puzzles (ms)
   engine_mode: "blitz"             # Passed as --mode <engine_mode> to KittyEngineV5
