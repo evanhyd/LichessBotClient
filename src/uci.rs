@@ -1,5 +1,6 @@
 use crate::config::{yaml_value_to_string, EngineConfig};
 use anyhow::{anyhow, bail, Context, Result};
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -11,15 +12,17 @@ pub struct UciEngine {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
-    debug: bool,
     tag: String,
     name: String,
+    write_buf: String,
+    read_buf: String,
+    last_raw_info: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct SearchParams {
-    pub initial_fen: String,
-    pub moves: String,
+#[derive(Debug, Clone, Copy)]
+pub struct SearchParams<'a> {
+    pub initial_fen: &'a str,
+    pub moves: &'a str,
     pub wtime_ms: u64,
     pub btime_ms: u64,
     pub winc_ms: u64,
@@ -38,10 +41,19 @@ pub struct SearchResult {
     pub nodes: Option<u64>,
     pub nps: Option<u64>,
     pub time_ms: Option<u64>,
+    pub hashfull: Option<u32>,
     pub pv: Option<String>,
 }
 
 impl SearchResult {
+    /// Parses `raw_info` into structured UCI fields (`depth`, `score_cp`, `pv`, etc.).
+    /// Call this *after* sending the move to Lichess so parsing adds zero latency to the move.
+    pub fn parse_raw_info(&mut self) {
+        if let Some(raw) = self.raw_info.clone() {
+            parse_uci_info(&raw, self);
+        }
+    }
+
     /// Formats a compact human-readable summary for Lichess `!eval` chat replies (White POV).
     pub fn format_chat_eval(&self, bot_is_white: bool) -> String {
         let sign = if bot_is_white { 1 } else { -1 };
@@ -100,30 +112,13 @@ impl UciEngine {
         let exe_abs = std::fs::canonicalize(&exe_path)
             .with_context(|| format!("Engine binary not found at {}", exe_path.display()))?;
 
-        let mut args: Vec<String> = Vec::new();
-        for (k, v) in &cfg.engine_options {
-            match v {
-                Some(val) => {
-                    args.push(format!("--{k}"));
-                    args.push(yaml_value_to_string(val));
-                }
-                None => args.push(format!("--{k}")),
-            }
-        }
-        if let Some(spd) = speed {
-            args.push("--mode".into());
-            args.push(spd.to_lowercase());
-        }
+        let args = cfg.flags_for(speed);
 
         let mut cmd = Command::new(&exe_abs);
-        cmd.args(&args)
+        cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(if cfg.silence_stderr {
-                Stdio::null()
-            } else {
-                Stdio::piped()
-            })
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
 
         if let Some(parent) = exe_abs.parent() {
@@ -178,9 +173,11 @@ impl UciEngine {
             child,
             stdin,
             stdout,
-            debug: cfg.debug,
             tag: tag.to_string(),
             name: default_name,
+            write_buf: String::with_capacity(2048),
+            read_buf: String::with_capacity(1024),
+            last_raw_info: String::with_capacity(1024),
         };
 
         engine.handshake(cfg).await?;
@@ -188,20 +185,12 @@ impl UciEngine {
     }
 
     async fn send(&mut self, line: &str) -> Result<()> {
-        if self.debug {
-            debug!("[{}] UCI -> {line}", self.tag);
-        }
-        self.stdin.write_all(line.as_bytes()).await?;
-        self.stdin.write_all(b"\n").await?;
-        self.stdin.flush().await?;
-        Ok(())
+        self.send_batch(&[line]).await
     }
 
     async fn send_batch(&mut self, lines: &[&str]) -> Result<()> {
         for line in lines {
-            if self.debug {
-                debug!("[{}] UCI -> {line}", self.tag);
-            }
+            debug!("[{}] UCI -> {line}", self.tag);
             self.stdin.write_all(line.as_bytes()).await?;
             self.stdin.write_all(b"\n").await?;
         }
@@ -232,11 +221,9 @@ impl UciEngine {
             );
             bail!("UCI engine exited unexpectedly ({status_desc})");
         }
-        if self.debug {
-            let trimmed = buf.trim();
-            if !trimmed.is_empty() {
-                debug!("[{}] UCI <- {trimmed}", self.tag);
-            }
+        let trimmed = buf.trim();
+        if !trimmed.is_empty() {
+            debug!("[{}] UCI <- {trimmed}", self.tag);
         }
         Ok(())
     }
@@ -270,15 +257,7 @@ impl UciEngine {
             self.send(&format!("setoption name {k} value {val}")).await?;
         }
 
-        self.send_batch(&["ucinewgame", "isready"]).await?;
-        loop {
-            self.read_line_into(&mut buf, Duration::from_secs(15), "ucinewgame + isready")
-                .await?;
-            if buf.trim() == "readyok" {
-                break;
-            }
-        }
-        Ok(())
+        self.new_game().await
     }
 
     pub async fn new_game(&mut self) -> Result<()> {
@@ -293,13 +272,15 @@ impl UciEngine {
         }
     }
 
-    pub async fn best_move(&mut self, params: &SearchParams) -> Result<SearchResult> {
-        let go_cmd = format!(
+    pub async fn best_move(&mut self, params: &SearchParams<'_>) -> Result<SearchResult> {
+        self.write_buf.clear();
+        write_position_cmd(&mut self.write_buf, params.initial_fen, params.moves);
+        let _ = writeln!(
+            self.write_buf,
             "go wtime {} btime {} winc {} binc {}",
             params.wtime_ms, params.btime_ms, params.winc_ms, params.binc_ms
         );
-        self.run_search(&params.initial_fen, &params.moves, &go_cmd)
-            .await
+        self.run_search_from_write_buf().await
     }
 
     pub async fn best_move_movetime(
@@ -308,64 +289,70 @@ impl UciEngine {
         moves: &str,
         movetime_ms: u64,
     ) -> Result<SearchResult> {
-        let go_cmd = format!("go movetime {movetime_ms}");
-        self.run_search(initial_fen, moves, &go_cmd).await
+        self.write_buf.clear();
+        write_position_cmd(&mut self.write_buf, initial_fen, moves);
+        let _ = writeln!(self.write_buf, "go movetime {movetime_ms}");
+        self.run_search_from_write_buf().await
     }
 
-    async fn run_search(
-        &mut self,
-        initial_fen: &str,
-        moves: &str,
-        go_cmd: &str,
-    ) -> Result<SearchResult> {
-        let pos_cmd = if initial_fen == "startpos" {
-            if moves.is_empty() {
-                "position startpos".to_string()
-            } else {
-                format!("position startpos moves {moves}")
-            }
-        } else if moves.is_empty() {
-            format!("position fen {initial_fen}")
-        } else {
-            format!("position fen {initial_fen} moves {moves}")
-        };
+    async fn run_search_from_write_buf(&mut self) -> Result<SearchResult> {
+        debug!("[{}] UCI -> {}", self.tag, self.write_buf.trim_end());
+        // Single batched write+flush directly from reused buffer (zero heap allocations)
+        self.stdin.write_all(self.write_buf.as_bytes()).await?;
+        self.stdin.flush().await?;
 
-        let full_ctx = format!("{pos_cmd} | {go_cmd}");
-
-        // Single batched write+flush for minimum pipe latency
-        self.send_batch(&[&pos_cmd, go_cmd]).await?;
-
-        let mut buf = String::with_capacity(512);
-        let mut last_raw_info = String::with_capacity(512);
+        self.last_raw_info.clear();
 
         loop {
-            self.read_line_into(&mut buf, Duration::from_secs(600), &full_ctx)
-                .await?;
-            let line = buf.trim();
+            self.read_buf.clear();
+            let read_res =
+                tokio::time::timeout(Duration::from_secs(600), self.stdout.read_line(&mut self.read_buf))
+                    .await;
+            let n = match read_res {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => {
+                    let ctx = self.write_buf.trim_end().replace('\n', " | ");
+                    bail!("[{}] Timed out waiting for UCI engine after: {ctx}", self.tag);
+                }
+            };
+            if n == 0 {
+                let ctx = self.write_buf.trim_end().replace('\n', " | ");
+                let status_desc = self.describe_exit_status().await;
+                error!(
+                    "[{}] ENGINE CRASHED / EXITED UNEXPECTEDLY ({status_desc}) | last command: {ctx}",
+                    self.tag
+                );
+                bail!("UCI engine exited unexpectedly ({status_desc})");
+            }
+            let line = self.read_buf.trim();
             if line.starts_with("info ") && (line.contains(" score ") || line.contains(" pv ")) {
-                last_raw_info.clear();
-                last_raw_info.push_str(line);
+                self.last_raw_info.clear();
+                self.last_raw_info.push_str(line);
             } else if let Some(rest) = line.strip_prefix("bestmove ") {
                 let mv = rest
                     .split_whitespace()
                     .next()
                     .ok_or_else(|| anyhow!("Malformed bestmove line: {line}"))?;
                 if mv == "(none)" || mv == "0000" {
+                    let ctx = self.write_buf.trim_end().replace('\n', " | ");
                     error!(
-                        "[{}] Engine returned illegal/empty bestmove ({line}) for: {full_ctx}",
+                        "[{}] Engine returned illegal/empty bestmove ({line}) for: {ctx}",
                         self.tag
                     );
                     bail!("Engine returned no legal move: {line}");
                 }
-                let mut result = SearchResult {
-                    best_move: mv.to_string(),
-                    ..Default::default()
+                // Return immediately without parsing info line — caller parses AFTER sending move
+                let raw_info = if self.last_raw_info.is_empty() {
+                    None
+                } else {
+                    Some(self.last_raw_info.clone())
                 };
-                // Parse only the final best-move info line once (zero wasted work on intermediate depths)
-                if !last_raw_info.is_empty() {
-                    parse_uci_info(&last_raw_info, &mut result);
-                }
-                return Ok(result);
+                return Ok(SearchResult {
+                    best_move: mv.to_string(),
+                    raw_info,
+                    ..Default::default()
+                });
             }
         }
     }
@@ -380,6 +367,20 @@ impl UciEngine {
             }
         }
     }
+}
+
+fn write_position_cmd(buf: &mut String, initial_fen: &str, moves: &str) {
+    if initial_fen == "startpos" {
+        buf.push_str("position startpos");
+    } else {
+        buf.push_str("position fen ");
+        buf.push_str(initial_fen);
+    }
+    if !moves.is_empty() {
+        buf.push_str(" moves ");
+        buf.push_str(moves);
+    }
+    buf.push('\n');
 }
 
 fn parse_uci_info(line: &str, out: &mut SearchResult) {
@@ -431,6 +432,11 @@ fn parse_uci_info(line: &str, out: &mut SearchResult) {
                     out.time_ms = Some(v);
                 }
             }
+            "hashfull" => {
+                if let Some(v) = iter.next().and_then(|s| s.parse().ok()) {
+                    out.hashfull = Some(v);
+                }
+            }
             "pv" => {
                 let pv: Vec<&str> = iter.collect();
                 if !pv.is_empty() {
@@ -450,7 +456,7 @@ mod tests {
 
     #[test]
     fn parses_uci_info_line_and_formats_eval() {
-        let line = "info depth 18 seldepth 26 score cp 45 nodes 4120000 nps 3322580 time 1240 pv e2e4 e7e5 g1f3";
+        let line = "info depth 18 seldepth 26 score cp 45 nodes 4120000 nps 3322580 time 1240 hashfull 277 pv e2e4 e7e5 g1f3";
         let mut res = SearchResult::default();
         parse_uci_info(line, &mut res);
         assert_eq!(res.raw_info.as_deref(), Some(line));
@@ -460,6 +466,7 @@ mod tests {
         assert_eq!(res.nodes, Some(4120000));
         assert_eq!(res.nps, Some(3322580));
         assert_eq!(res.time_ms, Some(1240));
+        assert_eq!(res.hashfull, Some(277));
         assert_eq!(res.pv.as_deref(), Some("e2e4 e7e5 g1f3"));
 
         assert_eq!(

@@ -2,39 +2,51 @@ token:
 url: "https://lichess.org/"
 
 engine:
-  path: "C:/Users/evanh/works/software/cutechess/engines/KittyEngineV5/KittyEngineV5.exe"
-  debug: false
-  silence_stderr: false
-  engine_options:                  # Passed as --<key> <value> CLI flags to the UCI engine
-    type: nnue                     # Evaluation policy: nnue (default), hce, or noop
+  path: "C:/Users/evanh/works/software/cutechess/engines/KittyEngineV5_experimental/KittyEngineV5.exe"
+  flags:                           # Raw CLI flags passed to the engine by game speed (falls back to default)
+    default: ["--type", "nnue", "--mode", "rapid"]
+    bullet: ["--type", "nnue", "--mode", "bullet"]
+    blitz: ["--type", "nnue", "--mode", "blitz"]
+    rapid: ["--type", "nnue", "--mode", "rapid"]
+    classical: ["--type", "nnue", "--mode", "classical"]
+    puzzle: ["--type", "nnue", "--mode", "blitz"]
   uci_options: {}                  # Optional UCI setoption pairs (e.g. Threads: 4)
 
-move_overhead: 140                 # Extra clock buffer (ms) subtracted from remaining time
-
-challenge:
+games:
   concurrency: 2                   # Max simultaneous games
-  games_reserved_for_humans: 1     # Keep 1 slot open for human challengers
+  reserved_for_humans: 1           # Slots reserved exclusively for human challengers
+  move_overhead: 140               # Extra clock buffer (ms) subtracted from remaining time
+  max_per_user: 5                  # Max simultaneous games with the same opponent
+
+  # Opponents & ELO bounds (null = no ELO limit)
+  accept_human: true
+  human_elo_range: null            # null = accept humans of any ELO
+  human_must_be_rated: false       # false = accept both rated and casual from humans
+
   accept_bot: true                 # Overridden to false by start-human-matchmaking.cmd
-  only_bot: false
-  min_increment: 1                 # Require at least 1s increment
-  max_increment: 20
+  bot_elo_range: 100               # Symmetric +- ELO for incoming & outgoing bot games (null = no limit)
+  bot_must_be_rated: true          # Incoming bot challenges must be rated
+
+  # Accepted time controls & variants
+  variants: ["standard"]
+  time_controls: ["bullet", "blitz", "rapid", "classical"]
   min_base: 0
   max_base: 2700                   # Up to 45 minutes
-  bullet_requires_increment: true
-  max_simultaneous_games_per_user: 5
-  variants:
-    - standard
-  time_controls:
-    - bullet
-    - blitz
-    - rapid
-    - classical
-  modes:
-    - casual
-    - rated
-  bot_must_be_rated: true          # Incoming bot challenges must be rated
-  bot_rating_difference: 100       # Incoming bot ELO bound: [my_rating - 100, my_rating + 100]
-  human_has_no_elo_limit: true     # Humans accepted regardless of ELO or rated/casual
+  min_increment: 1                 # Require at least 1s increment
+  max_increment: 20
+
+  # Outgoing bot matchmaking
+  auto_matchmaking: true           # Overridden by start-matchmaking.cmd / start-human-matchmaking.cmd
+  seek_during_games: true          # Allow seeking a bot while playing a human (respects reserved_for_humans)
+  seek_interval_mins: 1            # Minutes between outgoing matchmaking seeks
+  rating_preference: "same"        # "lower" (near min), "same" (near my ELO), "higher" (near max), or "none"
+  speed_distribution:              # Percentage weights for outgoing matchmaking
+    bullet: 42
+    blitz: 42
+    rapid: 16
+
+  block_list: []
+  allow_list: []
 
 greeting:
   hello: "😼"
@@ -45,18 +57,6 @@ greeting:
 chat:
   expose_eval_to_opponent: false   # If true, opponents in player chat can also use !eval and !pv
 
-matchmaking:
-  allow_matchmaking: true          # Overridden to false by start-human-matchmaking.cmd
-  allow_during_games: true
-  challenge_variant: "standard"
-  challenge_timeout: 1             # Minutes between outgoing matchmaking seeks
-  challenge_mode: "rated"          # Always send rated matchmaking challenges
-  opponent_rating_difference: 100  # Outgoing bot ELO bound: [my_rating - 100, my_rating + 100]
-  speed_distribution:              # Percentage weights for outgoing matchmaking
-    bullet: 40
-    blitz: 40
-    rapid: 20
-
 puzzle:
   movetime_ms: 2000                # Fixed search time per move (ms) in puzzle-only mode
   angle: "mix"                     # Puzzle theme/angle (e.g. mix, endgame, mateIn2, crushing)
@@ -64,4 +64,3 @@ puzzle:
   batch_size: 1                    # Puzzles fetched and submitted per batch (1..50)
   rated: true                      # Submit rated puzzle results (false for unrated)
   delay_ms: 1000                   # Delay between puzzles (ms)
-  engine_mode: "blitz"             # Passed as --mode <engine_mode> to KittyEngineV5

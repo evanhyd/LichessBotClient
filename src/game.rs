@@ -1,11 +1,142 @@
 use crate::api::{spawn_ndjson_reader, ApiError, LichessClient};
 use crate::chat::{handle_chat_line, ChatContext};
 use crate::config::SharedConfig;
+use crate::logging::{
+    write_game_record, GameRecord, MoveRecord, MoveUciInfo, PlayerRecord,
+};
 use crate::models::{GameEvent, GameFull, GameState};
 use crate::uci::{SearchParams, SearchResult, UciEngine};
 use anyhow::Result;
 use std::time::Duration;
+use tokio::sync::mpsc;
 use tracing::{error, info, warn};
+
+struct GameRecorder {
+    game_id: String,
+    tc: String,
+    white_starts: bool,
+    bot_is_white: bool,
+    white: PlayerRecord,
+    black: PlayerRecord,
+    moves: Vec<MoveRecord>,
+    pending_search: Option<(usize, SearchResult)>,
+}
+
+impl GameRecorder {
+    fn new(
+        game_id: &str,
+        tc: String,
+        initial_fen: &str,
+        bot_is_white: bool,
+        white: PlayerRecord,
+        black: PlayerRecord,
+    ) -> Self {
+        Self {
+            game_id: game_id.to_string(),
+            tc,
+            white_starts: fen_white_starts(initial_fen),
+            bot_is_white,
+            white,
+            black,
+            moves: Vec::with_capacity(256),
+            pending_search: None,
+        }
+    }
+
+    fn set_pending_search(&mut self, ply_1based: usize, search: SearchResult) {
+        self.pending_search = Some((ply_1based, search));
+    }
+
+    fn sync_moves(&mut self, state: &GameState) {
+        let total = state.ply();
+        let already = self.moves.len();
+        if total <= already {
+            return;
+        }
+        for (idx, mv) in state.moves.split_whitespace().enumerate().skip(already) {
+            let ply_num = idx + 1;
+            let is_white_move = if idx % 2 == 0 {
+                self.white_starts
+            } else {
+                !self.white_starts
+            };
+            let time_remain_ms = if idx + 1 == total {
+                Some(if is_white_move { state.wtime } else { state.btime })
+            } else {
+                None
+            };
+            let uci_info = match self.pending_search.as_ref() {
+                Some((p, _)) if *p == ply_num => self
+                    .pending_search
+                    .take()
+                    .map(|(_, s)| MoveUciInfo::from(&s)),
+                _ => None,
+            };
+            self.moves.push(MoveRecord {
+                ply: ply_num,
+                uci_move: mv.to_string(),
+                time_remain_ms,
+                uci_info,
+            });
+        }
+    }
+
+    fn finish_and_flush(mut self, status: &str, winner_raw: Option<&str>) {
+        // Preserve the last engine move if the game ended/errored before Lichess echoed it
+        if let Some((ply_num, search)) = self.pending_search.take() {
+            if ply_num == self.moves.len() + 1 {
+                self.moves.push(MoveRecord {
+                    ply: ply_num,
+                    uci_move: search.best_move.clone(),
+                    time_remain_ms: None,
+                    uci_info: Some(MoveUciInfo::from(&search)),
+                });
+            }
+        }
+
+        let bot_color = if self.bot_is_white { "w" } else { "b" };
+        let winner = match winner_raw {
+            Some("white") => Some("w"),
+            Some("black") => Some("b"),
+            _ => None,
+        };
+        let result = compute_bot_result(bot_color, status, winner);
+
+        let record = GameRecord {
+            game_id: self.game_id,
+            tc: self.tc,
+            result,
+            white: self.white,
+            black: self.black,
+            moves: self.moves,
+        };
+
+        // Offload JSON serialization + disk write so concurrent games never stall on I/O
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = write_game_record(&record) {
+                warn!("[{}] Failed to write game record to games log: {e:#}", record.game_id);
+            }
+        });
+    }
+}
+
+fn compute_bot_result(
+    bot_color: &'static str,
+    status: &str,
+    winner: Option<&'static str>,
+) -> &'static str {
+    if let Some(w) = winner {
+        if w == bot_color {
+            "w"
+        } else {
+            "l"
+        }
+    } else if matches!(status, "aborted" | "noStart" | "unknownFinish" | "error" | "disconnected") {
+        "*"
+    } else {
+        "d"
+    }
+}
 
 /// Plays a single Lichess game from start to finish using a dedicated UCI engine instance.
 pub async fn play_game(
@@ -14,10 +145,33 @@ pub async fn play_game(
     shared_cfg: SharedConfig,
     my_id: String,
     my_username: String,
+    opp_kind_tx: mpsc::Sender<(String, bool)>,
 ) {
     let game_url = format!("{}{game_id}", shared_cfg.get().url);
-    if let Err(e) = play_game_inner(&game_id, &game_url, &api, &shared_cfg, &my_id, &my_username).await {
-        error!("[{game_id}] Game {game_url} aborted with error: {e:#}");
+    let mut recorder: Option<GameRecorder> = None;
+    match play_game_inner(
+        &game_id,
+        &game_url,
+        &api,
+        &shared_cfg,
+        &my_id,
+        &my_username,
+        &opp_kind_tx,
+        &mut recorder,
+    )
+    .await
+    {
+        Ok(()) => {
+            if let Some(rec) = recorder.take() {
+                rec.finish_and_flush("disconnected", None);
+            }
+        }
+        Err(e) => {
+            error!("[{game_id}] Game {game_url} aborted with error: {e:#}");
+            if let Some(rec) = recorder.take() {
+                rec.finish_and_flush("error", None);
+            }
+        }
     }
 }
 
@@ -28,6 +182,8 @@ async fn play_game_inner(
     shared_cfg: &SharedConfig,
     my_id: &str,
     my_username: &str,
+    opp_kind_tx: &mpsc::Sender<(String, bool)>,
+    recorder: &mut Option<GameRecorder>,
 ) -> Result<()> {
     let mut engine: Option<UciEngine> = None;
     let mut is_white = true;
@@ -79,6 +235,7 @@ async fn play_game_inner(
                 GameEvent::GameFull(full) => {
                     let GameFull {
                         speed,
+                        clock,
                         initial_fen: fen,
                         white,
                         black,
@@ -86,10 +243,33 @@ async fn play_game_inner(
                     } = *full;
 
                     is_white = white.id.eq_ignore_ascii_case(my_id);
+                    let opp_is_bot = if is_white { black.is_bot() } else { white.is_bot() };
+                    let _ = opp_kind_tx.try_send((game_id.to_string(), opp_is_bot));
                     let white_name = if white.name.is_empty() { "Anonymous" } else { &white.name };
                     let black_name = if black.name.is_empty() { "Anonymous" } else { &black.name };
                     opponent_name = if is_white { black_name.to_string() } else { white_name.to_string() };
                     initial_fen = fen;
+
+                    if recorder.is_none() {
+                        let tc = match clock {
+                            Some(c) => format!("{}+{}", c.initial / 1000, c.increment / 1000),
+                            None => format!("{}+{}", state.wtime / 1000, state.winc / 1000),
+                        };
+                        *recorder = Some(GameRecorder::new(
+                            game_id,
+                            tc,
+                            &initial_fen,
+                            is_white,
+                            PlayerRecord {
+                                name: white_name.to_string(),
+                                rating: white.rating,
+                            },
+                            PlayerRecord {
+                                name: black_name.to_string(),
+                                rating: black.rating,
+                            },
+                        ));
+                    }
 
                     if engine.is_none() {
                         info!(
@@ -104,7 +284,7 @@ async fn play_game_inner(
                         engine = Some(uci);
                     }
 
-                    if !sent_hello && state.move_list().len() <= 1 {
+                    if !sent_hello && state.ply() <= 1 {
                         sent_hello = true;
                         let cfg = shared_cfg.get();
                         spawn_greetings(
@@ -143,12 +323,18 @@ async fn play_game_inner(
             };
 
             if !state.is_active() {
-                let ply = state.move_list().len();
+                if let Some(rec) = recorder.as_mut() {
+                    rec.sync_moves(&state);
+                }
+                let ply = state.ply();
                 info!(
                     "--- {game_url} | Game over after {ply} plies: status={} winner={}",
                     state.status,
                     state.winner.as_deref().unwrap_or("draw/none")
                 );
+                if let Some(rec) = recorder.take() {
+                    rec.finish_and_flush(&state.status, state.winner.as_deref());
+                }
                 let cfg = shared_cfg.get();
                 spawn_greetings(
                     api,
@@ -162,8 +348,11 @@ async fn play_game_inner(
                 break;
             }
 
-            let ply = state.move_list().len();
+            let ply = state.ply();
             if !is_our_turn(&initial_fen, ply, is_white) || last_ply_played == Some(ply) {
+                if let Some(rec) = recorder.as_mut() {
+                    rec.sync_moves(&state);
+                }
                 continue;
             }
 
@@ -172,7 +361,7 @@ async fn play_game_inner(
             };
 
             let cfg = shared_cfg.get();
-            let overhead = cfg.move_overhead;
+            let overhead = cfg.games.move_overhead;
             let wtime = if is_white {
                 state.wtime.saturating_sub(overhead).max(50)
             } else {
@@ -185,23 +374,41 @@ async fn play_game_inner(
             };
 
             let params = SearchParams {
-                initial_fen: initial_fen.clone(),
-                moves: state.moves.clone(),
+                initial_fen: &initial_fen,
+                moves: &state.moves,
                 wtime_ms: wtime,
                 btime_ms: btime,
                 winc_ms: state.winc,
                 binc_ms: state.binc,
             };
 
-            let search = uci.best_move(&params).await?;
+            let mut search = uci.best_move(&params).await?;
+            let move_res = api.make_move(game_id, &search.best_move).await;
+
+            // All non-critical bookkeeping (opponent move recording, UCI info parsing, console log)
+            // runs strictly AFTER the move has already been sent to Lichess.
+            if let Some(rec) = recorder.as_mut() {
+                rec.sync_moves(&state);
+            }
+            if let Err(e) = move_res {
+                warn!(
+                    "[{game_id}] Move {} was not accepted ({e:#}) — waiting for next gameState",
+                    search.best_move
+                );
+                continue;
+            }
+            search.parse_raw_info();
             if let Some(ref raw_info) = search.raw_info {
-                info!("[{game_id}] {raw_info}");
+                info!(target: "game_move", "[{game_id}] {raw_info}");
             }
             info!(
+                target: "game_move",
                 "[{game_id}] ply {ply} -> bestmove {} (w={}ms b={}ms)",
                 search.best_move, state.wtime, state.btime
             );
-            api.make_move(game_id, &search.best_move).await?;
+            if let Some(rec) = recorder.as_mut() {
+                rec.set_pending_search(ply + 1, search.clone());
+            }
             last_search = Some(search);
             last_ply_played = Some(ply);
         }
@@ -219,12 +426,16 @@ async fn play_game_inner(
     Ok(())
 }
 
-fn is_our_turn(initial_fen: &str, ply: usize, is_white: bool) -> bool {
-    let white_starts = if initial_fen == "startpos" {
+fn fen_white_starts(initial_fen: &str) -> bool {
+    if initial_fen == "startpos" {
         true
     } else {
         initial_fen.split_whitespace().nth(1).unwrap_or("w") == "w"
-    };
+    }
+}
+
+fn is_our_turn(initial_fen: &str, ply: usize, is_white: bool) -> bool {
+    let white_starts = fen_white_starts(initial_fen);
     let white_to_move = if ply % 2 == 0 {
         white_starts
     } else {

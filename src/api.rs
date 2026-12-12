@@ -1,17 +1,17 @@
 use crate::models::{
-    OnlineBot, PuzzleBatchResponse, PuzzleBatchSubmitRequest, PuzzleSolutionSubmit, TokenTestEntry,
-    UserProfile,
+    GameStartInfo, NowPlayingResponse, OnlineBot, PuzzleBatchResponse, PuzzleBatchSubmitRequest,
+    PuzzleSolutionSubmit, TokenTestEntry, UserProfile, UserStatus,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT};
 use reqwest::{Client, Response, StatusCode};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::warn;
 
-const MAX_CHAT_LEN: usize = 140;
+pub(crate) const MAX_CHAT_LEN: usize = 140;
 
 #[derive(Debug, Clone)]
 pub struct LichessClient {
@@ -49,7 +49,7 @@ impl LichessClient {
         );
         headers.insert(
             USER_AGENT,
-            HeaderValue::from_static("LichessBotOnRust/0.1.0"),
+            HeaderValue::from_static("LichessBotClient/0.1.0"),
         );
 
         let client = Client::builder()
@@ -121,6 +121,26 @@ impl LichessClient {
         resp.json().await.context("Failed to parse UserProfile")
     }
 
+    /// Fetches all games currently in progress for this account (`GET /api/account/playing`).
+    pub async fn get_playing_games(&self) -> Result<Vec<GameStartInfo>> {
+        let resp = self
+            .client
+            .get(self.url("/api/account/playing"))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .context("Failed to fetch /api/account/playing")?;
+
+        if !resp.status().is_success() {
+            bail!("GET /api/account/playing failed with HTTP {}", resp.status());
+        }
+        let parsed: NowPlayingResponse = resp
+            .json()
+            .await
+            .context("Failed to parse /api/account/playing response")?;
+        Ok(parsed.now_playing)
+    }
+
     pub async fn open_event_stream(&self) -> std::result::Result<Response, ApiError> {
         let resp = self
             .client
@@ -129,18 +149,7 @@ impl LichessClient {
             .await
             .map_err(|e| ApiError::Other(e.into()))?;
 
-        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
-            return Err(ApiError::RateLimited {
-                retry_after: Duration::from_secs(60),
-            });
-        }
-        if !resp.status().is_success() {
-            return Err(ApiError::Other(anyhow!(
-                "Event stream failed with HTTP {}",
-                resp.status()
-            )));
-        }
-        Ok(resp)
+        check_api_response(resp, "Event stream").await
     }
 
     pub async fn open_game_stream(&self, game_id: &str) -> std::result::Result<Response, ApiError> {
@@ -151,18 +160,7 @@ impl LichessClient {
             .await
             .map_err(|e| ApiError::Other(e.into()))?;
 
-        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
-            return Err(ApiError::RateLimited {
-                retry_after: Duration::from_secs(60),
-            });
-        }
-        if !resp.status().is_success() {
-            return Err(ApiError::Other(anyhow!(
-                "Game stream {game_id} failed with HTTP {}",
-                resp.status()
-            )));
-        }
-        Ok(resp)
+        check_api_response(resp, &format!("Game stream {game_id}")).await
     }
 
     pub async fn accept_challenge(&self, challenge_id: &str) -> Result<()> {
@@ -231,15 +229,8 @@ impl LichessClient {
             .map_err(|e| ApiError::Other(e.into()))?;
 
         if resp.status() == StatusCode::TOO_MANY_REQUESTS {
-            let body = resp.text().await.unwrap_or_default();
-            let retry_secs = serde_json::from_str::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|v| v.get("ratelimit")?.get("seconds")?.as_u64())
-                .unwrap_or(60)
-                .max(60);
-            return Err(ApiError::RateLimited {
-                retry_after: Duration::from_secs(retry_secs),
-            });
+            let retry_after = parse_rate_limit_delay(resp).await;
+            return Err(ApiError::RateLimited { retry_after });
         }
         if !resp.status().is_success() {
             let status = resp.status();
@@ -291,6 +282,40 @@ impl LichessClient {
             }
         }
         Ok(bots)
+    }
+
+    /// Batch-checks which of the given users are currently playing a game via `GET /api/users/status`.
+    /// Returns a lowercase set of usernames/ids that have `playing == true`.
+    pub async fn get_playing_users(&self, usernames: &[&str]) -> Result<HashSet<String>> {
+        let mut playing = HashSet::new();
+        for chunk in usernames.chunks(100) {
+            let ids = chunk.join(",");
+            let url = self.url(&format!("/api/users/status?ids={ids}"));
+            let resp = self
+                .client
+                .get(&url)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+                .context("Failed to fetch /api/users/status")?;
+
+            if !resp.status().is_success() {
+                bail!("GET /api/users/status failed with HTTP {}", resp.status());
+            }
+
+            let statuses: Vec<UserStatus> = resp.json().await?;
+            for st in statuses {
+                if st.playing {
+                    if !st.id.is_empty() {
+                        playing.insert(st.id.to_lowercase());
+                    }
+                    if !st.name.is_empty() {
+                        playing.insert(st.name.to_lowercase());
+                    }
+                }
+            }
+        }
+        Ok(playing)
     }
 
     pub async fn make_move(&self, game_id: &str, uci_move: &str) -> Result<()> {
@@ -357,18 +382,7 @@ impl LichessClient {
             .await
             .map_err(|e| ApiError::Other(e.into()))?;
 
-        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
-            return Err(ApiError::RateLimited {
-                retry_after: Duration::from_secs(60),
-            });
-        }
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ApiError::Other(anyhow!(
-                "GET {url} failed ({status}): {body}"
-            )));
-        }
+        let resp = check_api_response(resp, &format!("GET {url}")).await?;
         resp.json()
             .await
             .map_err(|e| ApiError::Other(e.into()))
@@ -395,22 +409,34 @@ impl LichessClient {
             .await
             .map_err(|e| ApiError::Other(e.into()))?;
 
-        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
-            return Err(ApiError::RateLimited {
-                retry_after: Duration::from_secs(60),
-            });
-        }
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ApiError::Other(anyhow!(
-                "POST {url} failed ({status}): {body}"
-            )));
-        }
+        let resp = check_api_response(resp, &format!("POST {url}")).await?;
         resp.json()
             .await
             .map_err(|e| ApiError::Other(e.into()))
     }
+}
+
+async fn parse_rate_limit_delay(resp: Response) -> Duration {
+    let body = resp.text().await.unwrap_or_default();
+    let retry_secs = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("ratelimit")?.get("seconds")?.as_u64())
+        .unwrap_or(60)
+        .max(60);
+    Duration::from_secs(retry_secs)
+}
+
+async fn check_api_response(resp: Response, ctx: &str) -> std::result::Result<Response, ApiError> {
+    if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+        let retry_after = parse_rate_limit_delay(resp).await;
+        return Err(ApiError::RateLimited { retry_after });
+    }
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(ApiError::Other(anyhow!("{ctx} failed ({status}): {body}")));
+    }
+    Ok(resp)
 }
 
 /// Spawns a task that reads an NDJSON streaming HTTP response line-by-line
@@ -426,8 +452,11 @@ pub fn spawn_ndjson_reader(resp: Response) -> mpsc::Receiver<Result<String>> {
                 Ok(bytes) => {
                     buf.extend_from_slice(&bytes);
                     while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                        let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
-                        let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
+                        let line = match std::str::from_utf8(&buf[..pos]) {
+                            Ok(s) => s.trim().to_string(),
+                            Err(_) => String::from_utf8_lossy(&buf[..pos]).trim().to_string(),
+                        };
+                        buf.drain(..=pos);
                         if tx.send(Ok(line)).await.is_err() {
                             return;
                         }

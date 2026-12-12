@@ -1,5 +1,6 @@
 use crate::api::{ApiError, LichessClient};
 use crate::config::SharedConfig;
+use crate::logging::{local_date_stamp, MoveUciInfo, AUTO_LOG_DIR};
 use crate::models::{PuzzleEntry, PuzzleSolutionSubmit};
 use crate::uci::UciEngine;
 use anyhow::{anyhow, Context, Result};
@@ -10,10 +11,9 @@ use shakmaty::uci::UciMove;
 use shakmaty::{Chess, EnPassantMode, Position};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::path::Path;
 use std::time::Duration;
 use tracing::{error, info, warn};
-
-const FAILED_PUZZLE_LOG: &str = "logs/failed_puzzles.jsonl";
 
 #[derive(Serialize)]
 struct FailedPuzzleRecord<'a> {
@@ -25,7 +25,8 @@ struct FailedPuzzleRecord<'a> {
     fen: &'a str,
     expected: &'a str,
     actual: &'a str,
-    uci_info: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uci_info: Option<&'a MoveUciInfo>,
 }
 
 struct FailureDetail {
@@ -33,7 +34,7 @@ struct FailureDetail {
     fen: String,
     expected: String,
     actual: String,
-    raw_info: Option<String>,
+    uci_info: Option<MoveUciInfo>,
 }
 
 /// Runs the bot in puzzle-only mode: fetches puzzle batches from Lichess, solves them with
@@ -46,12 +47,7 @@ pub async fn run_puzzle_mode(api: LichessClient, shared_cfg: SharedConfig) -> Re
         pcfg.angle, pcfg.difficulty, pcfg.movetime_ms, pcfg.batch_size, pcfg.rated
     );
 
-    let mut engine = UciEngine::spawn(
-        &init_cfg.engine,
-        Some(&pcfg.engine_mode),
-        "puzzle-engine",
-    )
-    .await?;
+    let mut engine = UciEngine::spawn(&init_cfg.engine, Some("puzzle"), "puzzle-engine").await?;
 
     let mut total_solved: u64 = 0;
     let mut total_failed: u64 = 0;
@@ -110,12 +106,8 @@ pub async fn run_puzzle_mode(api: LichessClient, shared_cfg: SharedConfig) -> Re
                 Err(e) => {
                     error!("[puzzle:{}] Error solving {puzzle_url}: {e:#}", entry.puzzle.id);
                     engine.quit().await;
-                    engine = UciEngine::spawn(
-                        &live_cfg.engine,
-                        Some(&live_pcfg.engine_mode),
-                        "puzzle-engine",
-                    )
-                    .await?;
+                    engine = UciEngine::spawn(&live_cfg.engine, Some("puzzle"), "puzzle-engine")
+                        .await?;
                     let crash_fen = replay_pgn_to_ply(&entry.game.pgn, entry.puzzle.initial_ply)
                         .map(|(p, _)| Fen::from_position(p, EnPassantMode::Legal).to_string())
                         .unwrap_or_else(|_| "unknown".into());
@@ -124,7 +116,7 @@ pub async fn run_puzzle_mode(api: LichessClient, shared_cfg: SharedConfig) -> Re
                         fen: crash_fen,
                         expected: entry.puzzle.solution.first().cloned().unwrap_or_default(),
                         actual: format!("ERROR: {e:#}"),
-                        raw_info: None,
+                        uci_info: None,
                     };
                     (false, Some(detail))
                 }
@@ -132,7 +124,7 @@ pub async fn run_puzzle_mode(api: LichessClient, shared_cfg: SharedConfig) -> Re
 
             if let Some(ref detail) = failure {
                 if let Err(e) = append_failed_puzzle_log(&puzzle_url, &entry, detail) {
-                    warn!("Could not write to {FAILED_PUZZLE_LOG}: {e:#}");
+                    warn!("Could not write failed puzzle log: {e:#}");
                 }
             }
 
@@ -240,7 +232,7 @@ async fn solve_single_puzzle(
         let expected = &solution[idx];
         let step_fen = Fen::from_position(pos.clone(), EnPassantMode::Legal).to_string();
         let moves_str = uci_moves.join(" ");
-        let search = engine
+        let mut search = engine
             .best_move_movetime("startpos", &moves_str, movetime_ms)
             .await?;
 
@@ -248,23 +240,26 @@ async fn solve_single_puzzle(
             info!("[puzzle:{}] step {step} | fen={step_fen} | {raw_info}", entry.puzzle.id);
         }
 
-        let got = search.best_move.as_str();
-        let is_exact = got.eq_ignore_ascii_case(expected);
-        let is_alt_mate = !is_exact && is_immediate_checkmate(&pos, got);
+        let is_exact = search.best_move.eq_ignore_ascii_case(expected);
+        let is_alt_mate = !is_exact && is_immediate_checkmate(&pos, &search.best_move);
 
         if !is_exact && !is_alt_mate {
             warn!(
-                "[puzzle:{}] MISMATCH at step {step}: engine played {got}, expected {expected} | fen={step_fen}",
-                entry.puzzle.id
+                "[puzzle:{}] MISMATCH at step {step}: engine played {}, expected {expected} | fen={step_fen}",
+                entry.puzzle.id, search.best_move
             );
+            search.parse_raw_info();
+            let uci_info = search.raw_info.as_ref().map(|_| MoveUciInfo::from(&search));
             return Ok(Some(FailureDetail {
                 step,
                 fen: step_fen,
                 expected: expected.clone(),
-                actual: got.to_string(),
-                raw_info: search.raw_info,
+                actual: search.best_move,
+                uci_info,
             }));
         }
+
+        let got = search.best_move.as_str();
 
         let uci_mv: UciMove = got.parse().with_context(|| format!("Invalid UCI move {got}"))?;
         let chess_mv = uci_mv.to_move(&pos).with_context(|| format!("Illegal move {got}"))?;
@@ -298,11 +293,9 @@ fn append_failed_puzzle_log(
     entry: &PuzzleEntry,
     detail: &FailureDetail,
 ) -> Result<()> {
-    fs::create_dir_all("logs")?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(FAILED_PUZZLE_LOG)?;
+    fs::create_dir_all(AUTO_LOG_DIR)?;
+    let path = Path::new(AUTO_LOG_DIR).join(format!("puzzles_{}.txt", local_date_stamp()));
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
 
     let record = FailedPuzzleRecord {
         puzzle_id: &entry.puzzle.id,
@@ -313,7 +306,7 @@ fn append_failed_puzzle_log(
         fen: &detail.fen,
         expected: &detail.expected,
         actual: &detail.actual,
-        uci_info: detail.raw_info.as_deref(),
+        uci_info: detail.uci_info.as_ref(),
     };
     let json_line = serde_json::to_string(&record)?;
     writeln!(file, "{json_line}")?;

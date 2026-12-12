@@ -15,134 +15,125 @@ pub struct BotConfig {
     #[serde(default = "default_url")]
     pub url: String,
     pub engine: EngineConfig,
-    #[serde(default = "default_move_overhead")]
-    pub move_overhead: u64,
     #[serde(default)]
-    pub challenge: ChallengeConfig,
+    pub games: GamesConfig,
     #[serde(default)]
     pub greeting: GreetingConfig,
     #[serde(default)]
     pub chat: ChatConfig,
     #[serde(default)]
-    pub matchmaking: MatchmakingConfig,
-    #[serde(default)]
     pub puzzle: PuzzleConfig,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct ChatConfig {
-    #[serde(default)]
-    pub expose_eval_to_opponent: bool,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct PuzzleConfig {
-    #[serde(default = "default_puzzle_movetime")]
-    pub movetime_ms: u64,
-    #[serde(default = "default_puzzle_angle")]
-    pub angle: String,
-    #[serde(default = "default_puzzle_difficulty")]
-    pub difficulty: String,
-    #[serde(default = "default_puzzle_batch_size")]
-    pub batch_size: usize,
-    #[serde(default = "default_true")]
-    pub rated: bool,
-    #[serde(default = "default_puzzle_delay")]
-    pub delay_ms: u64,
-    #[serde(default = "default_puzzle_engine_mode")]
-    pub engine_mode: String,
-}
-
-impl Default for PuzzleConfig {
-    fn default() -> Self {
-        Self {
-            movetime_ms: default_puzzle_movetime(),
-            angle: default_puzzle_angle(),
-            difficulty: default_puzzle_difficulty(),
-            batch_size: default_puzzle_batch_size(),
-            rated: true,
-            delay_ms: default_puzzle_delay(),
-            engine_mode: default_puzzle_engine_mode(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct EngineConfig {
     #[serde(default = "default_engine_path")]
     pub path: String,
+    /// Per-speed raw CLI flags (e.g. `bullet: ["--type", "nnue", "--mode", "bullet"]`, `default: [...]`).
     #[serde(default)]
-    pub debug: bool,
-    #[serde(default)]
-    pub silence_stderr: bool,
-    #[serde(default)]
-    pub engine_options: BTreeMap<String, Option<serde_yaml::Value>>,
+    pub flags: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub uci_options: BTreeMap<String, serde_yaml::Value>,
 }
 
+impl EngineConfig {
+    /// Returns the raw CLI flags configured for `speed` (lowercased), falling back to `default`.
+    pub fn flags_for(&self, speed: Option<&str>) -> &[String] {
+        if let Some(spd) = speed {
+            let key = spd.to_lowercase();
+            if let Some(f) = self.flags.get(&key) {
+                return f.as_slice();
+            }
+        }
+        self.flags
+            .get("default")
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
-pub struct ChallengeConfig {
+pub struct GamesConfig {
     #[serde(default = "default_concurrency")]
     pub concurrency: usize,
     #[serde(default = "default_reserved_humans")]
-    pub games_reserved_for_humans: usize,
+    pub reserved_for_humans: usize,
+    #[serde(default = "default_move_overhead")]
+    pub move_overhead: u64,
+    #[serde(default = "default_max_per_user")]
+    pub max_per_user: usize,
+
+    // Opponents & ELO limits (`None` = no ELO limit)
+    #[serde(default = "default_true")]
+    pub accept_human: bool,
+    #[serde(default)]
+    pub human_elo_range: Option<i32>,
+    #[serde(default)]
+    pub human_must_be_rated: bool,
+
     #[serde(default = "default_true")]
     pub accept_bot: bool,
-    #[serde(default)]
-    pub only_bot: bool,
-    #[serde(default = "default_max_increment")]
-    pub max_increment: u64,
-    #[serde(default = "default_min_increment")]
-    pub min_increment: u64,
-    #[serde(default = "default_max_base")]
-    pub max_base: u64,
-    #[serde(default)]
-    pub min_base: u64,
+    #[serde(default = "default_bot_elo_range")]
+    pub bot_elo_range: Option<i32>,
+    #[serde(default = "default_true")]
+    pub bot_must_be_rated: bool,
+
+    // Time controls & variants
     #[serde(default = "default_variants")]
     pub variants: Vec<String>,
     #[serde(default = "default_time_controls")]
     pub time_controls: Vec<String>,
-    #[serde(default = "default_modes")]
-    pub modes: Vec<String>,
-    #[serde(default = "default_true")]
-    pub bot_must_be_rated: bool,
-    #[serde(default = "default_rating_diff")]
-    pub bot_rating_difference: Option<i32>,
-    #[serde(default = "default_true")]
-    pub human_has_no_elo_limit: bool,
     #[serde(default)]
-    pub human_rating_difference: Option<i32>,
+    pub min_base: u64,
+    #[serde(default = "default_max_base")]
+    pub max_base: u64,
+    #[serde(default = "default_min_increment")]
+    pub min_increment: u64,
+    #[serde(default = "default_max_increment")]
+    pub max_increment: u64,
+
+    // Outgoing bot matchmaking
     #[serde(default = "default_true")]
-    pub bullet_requires_increment: bool,
-    #[serde(default = "default_max_sim_per_user")]
-    pub max_simultaneous_games_per_user: usize,
+    pub auto_matchmaking: bool,
+    #[serde(default = "default_true")]
+    pub seek_during_games: bool,
+    #[serde(default = "default_seek_interval")]
+    pub seek_interval_mins: u64,
+    #[serde(default = "default_rating_preference")]
+    pub rating_preference: String,
+    #[serde(default)]
+    pub speed_distribution: SpeedDistribution,
+
     #[serde(default)]
     pub block_list: Vec<String>,
     #[serde(default)]
     pub allow_list: Vec<String>,
 }
 
-impl Default for ChallengeConfig {
+impl Default for GamesConfig {
     fn default() -> Self {
         Self {
             concurrency: default_concurrency(),
-            games_reserved_for_humans: default_reserved_humans(),
+            reserved_for_humans: default_reserved_humans(),
+            move_overhead: default_move_overhead(),
+            max_per_user: default_max_per_user(),
+            accept_human: true,
+            human_elo_range: None,
+            human_must_be_rated: false,
             accept_bot: true,
-            only_bot: false,
-            max_increment: default_max_increment(),
-            min_increment: default_min_increment(),
-            max_base: default_max_base(),
-            min_base: 0,
+            bot_elo_range: default_bot_elo_range(),
+            bot_must_be_rated: true,
             variants: default_variants(),
             time_controls: default_time_controls(),
-            modes: default_modes(),
-            bot_must_be_rated: true,
-            bot_rating_difference: default_rating_diff(),
-            human_has_no_elo_limit: true,
-            human_rating_difference: None,
-            bullet_requires_increment: true,
-            max_simultaneous_games_per_user: default_max_sim_per_user(),
+            min_base: 0,
+            max_base: default_max_base(),
+            min_increment: default_min_increment(),
+            max_increment: default_max_increment(),
+            auto_matchmaking: true,
+            seek_during_games: true,
+            seek_interval_mins: default_seek_interval(),
+            rating_preference: default_rating_preference(),
+            speed_distribution: SpeedDistribution::default(),
             block_list: Vec::new(),
             allow_list: Vec::new(),
         }
@@ -159,6 +150,12 @@ pub struct GreetingConfig {
     pub hello_spectators: String,
     #[serde(default)]
     pub goodbye_spectators: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ChatConfig {
+    #[serde(default)]
+    pub expose_eval_to_opponent: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -182,42 +179,30 @@ impl Default for SpeedDistribution {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct MatchmakingConfig {
+pub struct PuzzleConfig {
+    #[serde(default = "default_puzzle_movetime")]
+    pub movetime_ms: u64,
+    #[serde(default = "default_puzzle_angle")]
+    pub angle: String,
+    #[serde(default = "default_puzzle_difficulty")]
+    pub difficulty: String,
+    #[serde(default = "default_puzzle_batch_size")]
+    pub batch_size: usize,
     #[serde(default = "default_true")]
-    pub allow_matchmaking: bool,
-    #[serde(default = "default_true")]
-    pub allow_during_games: bool,
-    #[serde(default = "default_standard")]
-    pub challenge_variant: String,
-    #[serde(default = "default_challenge_timeout")]
-    pub challenge_timeout: u64,
-    #[serde(default)]
-    pub speed_distribution: SpeedDistribution,
-    #[serde(default = "default_rating_diff")]
-    pub opponent_rating_difference: Option<i32>,
-    #[serde(default = "default_min_rating")]
-    pub opponent_min_rating: i32,
-    #[serde(default = "default_max_rating")]
-    pub opponent_max_rating: i32,
-    #[serde(default = "default_rated")]
-    pub challenge_mode: String,
-    #[serde(default)]
-    pub block_list: Vec<String>,
+    pub rated: bool,
+    #[serde(default = "default_puzzle_delay")]
+    pub delay_ms: u64,
 }
 
-impl Default for MatchmakingConfig {
+impl Default for PuzzleConfig {
     fn default() -> Self {
         Self {
-            allow_matchmaking: true,
-            allow_during_games: true,
-            challenge_variant: default_standard(),
-            challenge_timeout: default_challenge_timeout(),
-            speed_distribution: SpeedDistribution::default(),
-            opponent_rating_difference: default_rating_diff(),
-            opponent_min_rating: default_min_rating(),
-            opponent_max_rating: default_max_rating(),
-            challenge_mode: default_rated(),
-            block_list: Vec::new(),
+            movetime_ms: default_puzzle_movetime(),
+            angle: default_puzzle_angle(),
+            difficulty: default_puzzle_difficulty(),
+            batch_size: default_puzzle_batch_size(),
+            rated: true,
+            delay_ms: default_puzzle_delay(),
         }
     }
 }
@@ -301,13 +286,14 @@ fn read_and_apply(path: &Path, overrides: &CliOverrides) -> Result<(BotConfig, O
         cfg.url.push('/');
     }
     if let Some(allow_mm) = overrides.matchmaking_mode {
-        cfg.matchmaking.allow_matchmaking = allow_mm;
+        cfg.games.auto_matchmaking = allow_mm;
     }
     if overrides.human_only {
-        cfg.matchmaking.allow_matchmaking = false;
-        cfg.challenge.accept_bot = false;
-        cfg.challenge.only_bot = false;
-        cfg.challenge.human_has_no_elo_limit = true;
+        cfg.games.auto_matchmaking = false;
+        cfg.games.accept_bot = false;
+        cfg.games.accept_human = true;
+        cfg.games.human_elo_range = None;
+        cfg.games.human_must_be_rated = false;
     }
     Ok((cfg, mtime))
 }
@@ -328,17 +314,14 @@ fn default_engine_path() -> String {
 fn default_move_overhead() -> u64 { 140 }
 fn default_concurrency() -> usize { 2 }
 fn default_reserved_humans() -> usize { 1 }
-fn default_max_increment() -> u64 { 20 }
+fn default_max_per_user() -> usize { 5 }
 fn default_min_increment() -> u64 { 1 }
+fn default_max_increment() -> u64 { 20 }
 fn default_max_base() -> u64 { 2700 }
-fn default_max_sim_per_user() -> usize { 5 }
-fn default_rating_diff() -> Option<i32> { Some(100) }
+fn default_bot_elo_range() -> Option<i32> { Some(100) }
 fn default_true() -> bool { true }
-fn default_standard() -> String { "standard".into() }
-fn default_rated() -> String { "rated".into() }
-fn default_challenge_timeout() -> u64 { 1 }
-fn default_min_rating() -> i32 { 600 }
-fn default_max_rating() -> i32 { 4000 }
+fn default_seek_interval() -> u64 { 1 }
+fn default_rating_preference() -> String { "same".into() }
 fn default_bullet_weight() -> u32 { 40 }
 fn default_blitz_weight() -> u32 { 40 }
 fn default_rapid_weight() -> u32 { 20 }
@@ -346,10 +329,8 @@ fn default_variants() -> Vec<String> { vec!["standard".into()] }
 fn default_time_controls() -> Vec<String> {
     vec!["bullet".into(), "blitz".into(), "rapid".into(), "classical".into()]
 }
-fn default_modes() -> Vec<String> { vec!["casual".into(), "rated".into()] }
 fn default_puzzle_movetime() -> u64 { 1000 }
 fn default_puzzle_angle() -> String { "mix".into() }
 fn default_puzzle_difficulty() -> String { "normal".into() }
 fn default_puzzle_batch_size() -> usize { 1 }
 fn default_puzzle_delay() -> u64 { 1000 }
-fn default_puzzle_engine_mode() -> String { "blitz".into() }

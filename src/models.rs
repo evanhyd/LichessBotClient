@@ -68,6 +68,16 @@ pub struct OnlineBot {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct UserStatus {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub playing: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct TokenTestEntry {
     #[serde(default, deserialize_with = "null_as_default")]
     pub scopes: String,
@@ -113,6 +123,15 @@ impl GameStartInfo {
 pub struct OpponentInfo {
     #[serde(default)]
     pub username: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NowPlayingResponse {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub now_playing: Vec<GameStartInfo>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -131,6 +150,8 @@ pub struct Challenge {
     pub dest_user: Option<ChallengePlayer>,
     #[serde(default)]
     pub decline_reason: Option<String>,
+    #[serde(default)]
+    pub decline_reason_key: Option<String>,
 }
 
 impl Challenge {
@@ -218,9 +239,20 @@ pub enum GameEvent {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GameClock {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub initial: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub increment: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GameFull {
     #[serde(default, deserialize_with = "null_as_default")]
     pub speed: String,
+    #[serde(default)]
+    pub clock: Option<GameClock>,
     #[serde(default = "default_startpos", deserialize_with = "null_as_startpos")]
     pub initial_fen: String,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -237,7 +269,15 @@ pub struct GamePlayer {
     #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
     #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
     pub rating: Option<i32>,
+}
+
+impl GamePlayer {
+    pub fn is_bot(&self) -> bool {
+        self.title.as_deref() == Some("BOT")
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -263,8 +303,8 @@ impl GameState {
         matches!(self.status.as_str(), "started" | "created")
     }
 
-    pub fn move_list(&self) -> Vec<&str> {
-        self.moves.split_whitespace().collect()
+    pub fn ply(&self) -> usize {
+        self.moves.split_whitespace().count()
     }
 }
 

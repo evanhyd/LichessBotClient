@@ -3,6 +3,7 @@ mod challenge;
 mod chat;
 mod config;
 mod game;
+mod logging;
 mod matchmaking;
 mod models;
 mod puzzle;
@@ -11,6 +12,7 @@ mod uci;
 use crate::api::{spawn_ndjson_reader, ApiError, LichessClient};
 use crate::challenge::evaluate_challenge;
 use crate::config::{CliOverrides, SharedConfig};
+use crate::logging::{DailyBufferedWriter, AUTO_LOG_DIR};
 use crate::matchmaking::Matchmaker;
 use crate::models::{Challenge, StreamEvent};
 use crate::uci::UciEngine;
@@ -24,11 +26,10 @@ use tracing::{error, info, warn};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::{fmt, EnvFilter};
+use tracing_subscriber::{fmt, EnvFilter, Layer};
 
 const EVENT_STREAM_SILENCE_SECS: u64 = 90;
 const RESTART_DELAY_SECS: u64 = 600; // 10 minutes on fatal disconnect
-const AUTO_LOG_DIR: &str = "logs";
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum MatchmakingArg {
@@ -59,7 +60,7 @@ struct Cli {
     #[arg(short, long)]
     verbose: bool,
 
-    /// Optional explicit log file path (overrides default daily rotating logs/lichess-bot.log)
+    /// Optional explicit log file path (overrides default daily logs/logs_YYYY_MM_DD.txt)
     #[arg(short = 'l', long)]
     logfile: Option<PathBuf>,
 
@@ -73,53 +74,47 @@ struct ActiveGame {
     is_bot: bool,
 }
 
-fn init_logging(cli: &Cli) -> Option<WorkerGuard> {
-    let filter_str = if cli.verbose {
-        "lichess_bot_rust=debug,info"
+fn init_logging(cli: &Cli) -> Vec<WorkerGuard> {
+    let (console_filter_str, file_filter_str) = if cli.verbose {
+        (
+            "lichess_bot_rust=debug,game_move=info,info",
+            "lichess_bot_rust=debug,game_move=off,info",
+        )
     } else {
-        "lichess_bot_rust=info,warn"
+        (
+            "lichess_bot_rust=info,game_move=info,warn",
+            "lichess_bot_rust=info,game_move=off,warn",
+        )
     };
-    let env_filter = EnvFilter::new(filter_str);
-    let console_layer = fmt::layer().with_target(false);
+    let (nb_stdout, stdout_guard) = tracing_appender::non_blocking(std::io::stdout());
+    let console_layer = fmt::layer()
+        .with_writer(nb_stdout)
+        .with_target(false)
+        .with_filter(EnvFilter::new(console_filter_str));
 
     if cli.disable_auto_logging && cli.logfile.is_none() {
-        tracing_subscriber::registry()
-            .with(env_filter)
-            .with(console_layer)
-            .init();
-        return None;
+        tracing_subscriber::registry().with(console_layer).init();
+        return vec![stdout_guard];
     }
 
-    let (non_blocking, guard) = if let Some(ref path) = cli.logfile {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .expect("Failed to open specified --logfile");
-        tracing_appender::non_blocking(file)
-    } else {
-        let _ = std::fs::create_dir_all(AUTO_LOG_DIR);
-        let file_appender = tracing_appender::rolling::daily(AUTO_LOG_DIR, "lichess-bot.log");
-        tracing_appender::non_blocking(file_appender)
+    let writer = match cli.logfile {
+        Some(ref path) => DailyBufferedWriter::fixed(path),
+        None => DailyBufferedWriter::daily(AUTO_LOG_DIR, "logs"),
     };
+    let (nb_file, file_guard) = tracing_appender::non_blocking(writer);
 
     let file_layer = fmt::layer()
-        .with_writer(non_blocking)
+        .with_writer(nb_file)
         .with_ansi(false)
-        .with_target(false);
+        .with_target(false)
+        .with_filter(EnvFilter::new(file_filter_str));
 
     tracing_subscriber::registry()
-        .with(env_filter)
         .with(console_layer)
         .with(file_layer)
         .init();
 
-    Some(guard)
+    vec![stdout_guard, file_guard]
 }
 
 #[tokio::main]
@@ -163,7 +158,7 @@ async fn run_bot(config_path: &PathBuf, overrides: CliOverrides, puzzle_only: bo
     let shared_cfg = SharedConfig::load(config_path, overrides)?;
     let cfg = shared_cfg.get();
 
-    info!("=== LichessBotOnRust v{} ===", env!("CARGO_PKG_VERSION"));
+    info!("=== LichessBotClient v{} ===", env!("CARGO_PKG_VERSION"));
     if puzzle_only {
         let api = LichessClient::new(&cfg.token, &cfg.url)?;
         let profile = api.get_profile().await?;
@@ -173,8 +168,21 @@ async fn run_bot(config_path: &PathBuf, overrides: CliOverrides, puzzle_only: bo
 
     if shared_cfg.is_human_only() {
         info!("Mode: HUMAN-ONLY (waiting for human challenges only, no ELO limit)");
-    } else if cfg.matchmaking.allow_matchmaking {
-        info!("Mode: MATCHMAKING + INCOMING (bots: rated +- {:?} ELO, humans: all)", cfg.challenge.bot_rating_difference);
+    } else if cfg.games.auto_matchmaking {
+        let bot_elo = cfg
+            .games
+            .bot_elo_range
+            .map(|r| format!("+-{r}"))
+            .unwrap_or_else(|| "any".into());
+        let human_elo = cfg
+            .games
+            .human_elo_range
+            .map(|r| format!("+-{r}"))
+            .unwrap_or_else(|| "any".into());
+        let bot_rated = if cfg.games.bot_must_be_rated { "rated" } else { "any" };
+        info!(
+            "Mode: MATCHMAKING + INCOMING (bots: {bot_rated}, ELO {bot_elo}; humans: ELO {human_elo})"
+        );
     } else {
         info!("Mode: WAIT-ONLY (no outgoing matchmaking)");
     }
@@ -200,8 +208,9 @@ async fn run_bot(config_path: &PathBuf, overrides: CliOverrides, puzzle_only: bo
     let mut started_game_ids: HashSet<String> = HashSet::new();
     let mut matchmaker = Matchmaker::new();
     let (game_done_tx, mut game_done_rx) = mpsc::channel::<String>(32);
+    let (opp_kind_tx, mut opp_kind_rx) = mpsc::channel::<(String, bool)>(32);
 
-    let mut mm_interval = tokio::time::interval(Duration::from_secs(10));
+    let mut mm_interval = tokio::time::interval(Duration::from_secs(2));
     mm_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // Event stream reconnect loop with exponential backoff on rapid disconnects
@@ -220,6 +229,34 @@ async fn run_bot(config_path: &PathBuf, overrides: CliOverrides, puzzle_only: bo
         };
 
         let connected_at = std::time::Instant::now();
+        matchmaker.defer_after_reconnect();
+
+        // Sync any already-active games from Lichess before matchmaking or accepting new challenges
+        if let Ok(playing) = api.get_playing_games().await {
+            if !playing.is_empty() {
+                info!("Found {} ongoing game(s) on Lichess after connect/reconnect.", playing.len());
+                for g in playing {
+                    if let Some(gid) = g.resolved_id().map(str::to_string) {
+                        let opp_name = g
+                            .opponent
+                            .as_ref()
+                            .and_then(|o| o.username.clone())
+                            .unwrap_or_default();
+                        let opp_is_bot = match g.opponent.as_ref().and_then(|o| o.title.as_deref()) {
+                            Some("BOT") => true,
+                            Some(_) => false,
+                            // Conservative default until GameFull confirms whether the resumed opponent is BOT or human
+                            None => true,
+                        };
+                        active_games.entry(gid).or_insert(ActiveGame {
+                            opponent: opp_name,
+                            is_bot: opp_is_bot,
+                        });
+                    }
+                }
+            }
+        }
+
         info!("Listening to Lichess event stream...");
         let mut event_rx = spawn_ndjson_reader(resp);
 
@@ -239,11 +276,19 @@ async fn run_bot(config_path: &PathBuf, overrides: CliOverrides, puzzle_only: bo
                     }
                 }
 
+                Some((gid, opp_is_bot)) = opp_kind_rx.recv() => {
+                    if let Some(entry) = active_games.get_mut(&gid) {
+                        entry.is_bot = opp_is_bot;
+                    }
+                }
+
                 _ = mm_interval.tick() => {
                     let current_cfg = shared_cfg.get();
-                    let active_total = active_games.len();
-                    let active_bots = active_games.values().filter(|g| g.is_bot).count();
-                    matchmaker.tick(&api, &current_cfg, &profile, active_total, active_bots).await;
+                    let pending_in_total = known_challenge_opponents.len();
+                    let pending_in_bots = known_challenge_opponents.values().filter(|(_, b)| *b).count();
+                    let active_total = active_games.len() + pending_in_total;
+                    let active_bots = active_games.values().filter(|g| g.is_bot).count() + pending_in_bots;
+                    matchmaker.tick(&api, &current_cfg.games, &profile, active_total, active_bots).await;
                 }
 
                 maybe_line = tokio::time::timeout(Duration::from_secs(EVENT_STREAM_SILENCE_SECS), event_rx.recv()) => {
@@ -287,6 +332,7 @@ async fn run_bot(config_path: &PathBuf, overrides: CliOverrides, puzzle_only: bo
                                 &profile.username,
                                 &active_games,
                                 &mut known_challenge_opponents,
+                                matchmaker.has_pending(),
                                 &challenge,
                             )
                             .await;
@@ -303,7 +349,15 @@ async fn run_bot(config_path: &PathBuf, overrides: CliOverrides, puzzle_only: bo
                                 dest,
                                 challenge.decline_reason.as_deref().unwrap_or("unknown")
                             );
-                            matchmaker.on_challenge_declined(&challenge.id, dest);
+                            // Only put the opponent on cooldown if WE sent this challenge
+                            if challenge.challenger_name().eq_ignore_ascii_case(&profile.username) {
+                                matchmaker.on_challenge_declined(
+                                    &challenge.id,
+                                    dest,
+                                    &challenge.speed,
+                                    challenge.decline_reason_key.as_deref(),
+                                );
+                            }
                         }
                         StreamEvent::GameStart { game } => {
                             let Some(gid) = game.resolved_id().map(str::to_string) else {
@@ -314,7 +368,7 @@ async fn run_bot(config_path: &PathBuf, overrides: CliOverrides, puzzle_only: bo
                                 continue;
                             }
                             started_game_ids.insert(gid.clone());
-                            matchmaker.on_challenge_accepted(&gid);
+                            let was_outgoing_bot = matchmaker.on_challenge_accepted(&gid);
 
                             let (opp_name, opp_is_bot) = known_challenge_opponents
                                 .remove(&gid)
@@ -324,7 +378,14 @@ async fn run_bot(config_path: &PathBuf, overrides: CliOverrides, puzzle_only: bo
                                         .as_ref()
                                         .and_then(|o| o.username.clone())
                                         .unwrap_or_default();
-                                    (name, false)
+                                    let is_bot_title = game
+                                        .opponent
+                                        .as_ref()
+                                        .and_then(|o| o.title.as_deref())
+                                        == Some("BOT");
+                                    let already_marked_bot =
+                                        active_games.get(&gid).is_some_and(|g| g.is_bot);
+                                    (name, was_outgoing_bot || is_bot_title || already_marked_bot)
                                 });
 
                             active_games.insert(
@@ -340,9 +401,10 @@ async fn run_bot(config_path: &PathBuf, overrides: CliOverrides, puzzle_only: bo
                             let my_id = profile.id.clone();
                             let my_name = profile.username.clone();
                             let done_tx = game_done_tx.clone();
+                            let kind_tx = opp_kind_tx.clone();
 
                             tokio::spawn(async move {
-                                game::play_game(gid.clone(), api_clone, cfg_clone, my_id, my_name).await;
+                                game::play_game(gid.clone(), api_clone, cfg_clone, my_id, my_name, kind_tx).await;
                                 let _ = done_tx.send(gid).await;
                             });
                         }
@@ -376,6 +438,7 @@ async fn handle_incoming_challenge(
     my_username: &str,
     active_games: &HashMap<String, ActiveGame>,
     known_opponents: &mut HashMap<String, (String, bool)>,
+    has_pending_outgoing_bot: bool,
     challenge: &Challenge,
 ) {
     let challenger_name = challenge.challenger_name();
@@ -384,19 +447,20 @@ async fn handle_incoming_challenge(
     }
 
     let cfg = shared_cfg.get();
+    let gcfg = &cfg.games;
     let is_bot = challenge.challenger_is_bot();
-    let active_total = active_games.len();
-    let active_bots = active_games.values().filter(|g| g.is_bot).count();
-    let max_bot_games = cfg
-        .challenge
-        .concurrency
-        .saturating_sub(cfg.challenge.games_reserved_for_humans);
+    let outgoing_bot_slot = usize::from(has_pending_outgoing_bot);
+    let pending_total = known_opponents.len() + outgoing_bot_slot;
+    let pending_bots = known_opponents.values().filter(|(_, b)| *b).count() + outgoing_bot_slot;
+    let active_total = active_games.len() + pending_total;
+    let active_bots = active_games.values().filter(|g| g.is_bot).count() + pending_bots;
+    let max_bot_games = gcfg.concurrency.saturating_sub(gcfg.reserved_for_humans);
 
-    // Check concurrency slots
-    if active_total >= cfg.challenge.concurrency || (is_bot && active_bots >= max_bot_games) {
+    // Check concurrency slots (including in-flight accepted and outgoing matchmaking challenges)
+    if active_total >= gcfg.concurrency || (is_bot && active_bots >= max_bot_games) {
         info!(
-            "Declining challenge {} from {} (later: concurrency {}/{})",
-            challenge.id, challenger_name, active_total, cfg.challenge.concurrency
+            "Declining challenge {} from {} (later: total {}/{}, bots {}/{})",
+            challenge.id, challenger_name, active_total, gcfg.concurrency, active_bots, max_bot_games
         );
         let _ = api.decline_challenge(&challenge.id, "later").await;
         return;
@@ -409,7 +473,7 @@ async fn handle_incoming_challenge(
 
     match evaluate_challenge(
         challenge,
-        &cfg.challenge,
+        gcfg,
         my_username,
         shared_cfg.is_human_only(),
         games_with_user,

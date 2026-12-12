@@ -1,8 +1,6 @@
-use crate::api::LichessClient;
+use crate::api::{LichessClient, MAX_CHAT_LEN};
 use crate::uci::SearchResult;
 use tracing::info;
-
-const MAX_CHAT_LEN: usize = 140;
 
 pub struct ChatContext<'a> {
     pub game_id: &'a str,
@@ -37,7 +35,7 @@ pub fn handle_chat_line(
         Some("Supported commands: !name, !eval (or any text starting with !eval), !pv".to_string())
     } else if cmd == "name" {
         Some(format!(
-            "{} running {} (LichessBotOnRust v{})",
+            "{} running {} (LichessBotClient v{})",
             ctx.my_username,
             ctx.engine_name,
             env!("CARGO_PKG_VERSION")

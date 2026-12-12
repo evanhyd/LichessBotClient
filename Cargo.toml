@@ -6,6 +6,7 @@ description = "Fast, lightweight, UCI-only Lichess bot written in Rust"
 
 [dependencies]
 anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 rand = "0.9"
