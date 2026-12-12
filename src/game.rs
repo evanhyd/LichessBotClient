@@ -11,6 +11,9 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
+/// Lichess auto-aborts if ply 0 or ply 1 takes >30s; send UCI `stop` at 20s to guarantee a move in time.
+const FIRST_MOVE_STOP_SECS: u64 = 20;
+
 struct GameRecorder {
     game_id: String,
     tc: String,
@@ -382,7 +385,93 @@ async fn play_game_inner(
                 binc_ms: state.binc,
             };
 
-            let mut search = uci.best_move(&params).await?;
+            uci.start_search(&params).await?;
+
+            let first_move_cap = tokio::time::sleep(Duration::from_secs(FIRST_MOVE_STOP_SECS));
+            tokio::pin!(first_move_cap);
+            let mut cap_active = ply <= 1;
+
+            let maybe_search = loop {
+                tokio::select! {
+                    res = uci.wait_for_bestmove() => {
+                        break Some(res?);
+                    }
+                    _ = &mut first_move_cap, if cap_active => {
+                        cap_active = false;
+                        warn!(
+                            "[{game_id}] Ply {ply} reached {FIRST_MOVE_STOP_SECS}s first-move cap — sending UCI stop to avoid Lichess abort"
+                        );
+                        let _ = uci.send_stop().await;
+                    }
+                    maybe_line = rx.recv() => {
+                        match maybe_line {
+                            Some(Ok(line)) => {
+                                if line.is_empty() {
+                                    continue;
+                                }
+                                let Ok(ev) = serde_json::from_str::<GameEvent>(&line) else {
+                                    continue;
+                                };
+                                match ev {
+                                    GameEvent::GameState(st) if !st.is_active() => {
+                                        let _ = uci.send_stop().await;
+                                        if let Some(rec) = recorder.as_mut() {
+                                            rec.sync_moves(&st);
+                                        }
+                                        let end_ply = st.ply();
+                                        info!(
+                                            "--- {game_url} | Game over during search after {end_ply} plies: status={} winner={}",
+                                            st.status,
+                                            st.winner.as_deref().unwrap_or("draw/none")
+                                        );
+                                        if let Some(rec) = recorder.take() {
+                                            rec.finish_and_flush(&st.status, st.winner.as_deref());
+                                        }
+                                        let cfg = shared_cfg.get();
+                                        spawn_greetings(
+                                            api,
+                                            game_id,
+                                            &cfg.greeting.goodbye,
+                                            &cfg.greeting.goodbye_spectators,
+                                            &opponent_name,
+                                            my_username,
+                                        );
+                                        game_over = true;
+                                        break None;
+                                    }
+                                    GameEvent::ChatLine { username, text, room } => {
+                                        let eng_name = uci.engine_name();
+                                        let cfg = shared_cfg.get();
+                                        let ctx = ChatContext {
+                                            game_id,
+                                            game_url,
+                                            my_username,
+                                            engine_name: eng_name,
+                                            bot_is_white: is_white,
+                                            expose_eval_to_opponent: cfg.chat.expose_eval_to_opponent,
+                                            last_search: last_search.as_ref(),
+                                        };
+                                        handle_chat_line(api, &ctx, &room, &username, &text);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Some(Err(e)) => {
+                                warn!("[{game_id}] Stream interrupted during search: {e:#}");
+                                break Some(uci.wait_for_bestmove().await?);
+                            }
+                            None => {
+                                warn!("[{game_id}] Stream closed during search");
+                                break Some(uci.wait_for_bestmove().await?);
+                            }
+                        }
+                    }
+                }
+            };
+
+            let Some(mut search) = maybe_search else {
+                break; // Game finished while searching
+            };
             let move_res = api.make_move(game_id, &search.best_move).await;
 
             // All non-critical bookkeeping (opponent move recording, UCI info parsing, console log)

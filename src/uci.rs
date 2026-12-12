@@ -4,18 +4,17 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tracing::{debug, error, warn};
 
 pub struct UciEngine {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdout_lines: Lines<BufReader<ChildStdout>>,
     tag: String,
     name: String,
     write_buf: String,
-    read_buf: String,
     last_raw_info: String,
 }
 
@@ -135,12 +134,13 @@ impl UciEngine {
             .stdin
             .take()
             .ok_or_else(|| anyhow!("Failed to open engine stdin"))?;
-        let stdout = BufReader::new(
+        let stdout_lines = BufReader::new(
             child
                 .stdout
                 .take()
                 .ok_or_else(|| anyhow!("Failed to open engine stdout"))?,
-        );
+        )
+        .lines();
 
         // Capture engine stderr into the log file & console so crashes/assertions are always recorded
         if let Some(stderr) = child.stderr.take() {
@@ -172,11 +172,10 @@ impl UciEngine {
         let mut engine = Self {
             child,
             stdin,
-            stdout,
+            stdout_lines,
             tag: tag.to_string(),
             name: default_name,
             write_buf: String::with_capacity(2048),
-            read_buf: String::with_capacity(1024),
             last_raw_info: String::with_capacity(1024),
         };
 
@@ -198,14 +197,8 @@ impl UciEngine {
         Ok(())
     }
 
-    async fn read_line_into(
-        &mut self,
-        buf: &mut String,
-        timeout: Duration,
-        last_cmd: &str,
-    ) -> Result<()> {
-        buf.clear();
-        let n = tokio::time::timeout(timeout, self.stdout.read_line(buf))
+    async fn read_line_timeout(&mut self, timeout: Duration, last_cmd: &str) -> Result<String> {
+        let maybe_line = tokio::time::timeout(timeout, self.stdout_lines.next_line())
             .await
             .with_context(|| {
                 format!(
@@ -213,19 +206,19 @@ impl UciEngine {
                     self.tag
                 )
             })??;
-        if n == 0 {
+        let Some(line) = maybe_line else {
             let status_desc = self.describe_exit_status().await;
             error!(
                 "[{}] ENGINE CRASHED / EXITED UNEXPECTEDLY ({status_desc}) | last command: {last_cmd}",
                 self.tag
             );
             bail!("UCI engine exited unexpectedly ({status_desc})");
-        }
-        let trimmed = buf.trim();
+        };
+        let trimmed = line.trim();
         if !trimmed.is_empty() {
             debug!("[{}] UCI <- {trimmed}", self.tag);
         }
-        Ok(())
+        Ok(line)
     }
 
     async fn describe_exit_status(&mut self) -> String {
@@ -240,11 +233,10 @@ impl UciEngine {
     }
 
     async fn handshake(&mut self, cfg: &EngineConfig) -> Result<()> {
-        let mut buf = String::with_capacity(256);
         self.send("uci").await?;
         loop {
-            self.read_line_into(&mut buf, Duration::from_secs(15), "uci").await?;
-            let line = buf.trim();
+            let raw = self.read_line_timeout(Duration::from_secs(15), "uci").await?;
+            let line = raw.trim();
             if let Some(id_name) = line.strip_prefix("id name ") {
                 self.name = id_name.trim().to_string();
             } else if line == "uciok" {
@@ -261,18 +253,20 @@ impl UciEngine {
     }
 
     pub async fn new_game(&mut self) -> Result<()> {
-        let mut buf = String::with_capacity(64);
         self.send_batch(&["ucinewgame", "isready"]).await?;
         loop {
-            self.read_line_into(&mut buf, Duration::from_secs(15), "ucinewgame + isready")
+            let raw = self
+                .read_line_timeout(Duration::from_secs(15), "ucinewgame + isready")
                 .await?;
-            if buf.trim() == "readyok" {
+            if raw.trim() == "readyok" {
                 return Ok(());
             }
         }
     }
 
-    pub async fn best_move(&mut self, params: &SearchParams<'_>) -> Result<SearchResult> {
+    /// Sends `position ...` + `go ...` in a single batched write+flush without waiting for `bestmove`.
+    /// Follow with `wait_for_bestmove()` (which is cancel-safe for `tokio::select!`).
+    pub async fn start_search(&mut self, params: &SearchParams<'_>) -> Result<()> {
         self.write_buf.clear();
         write_position_cmd(&mut self.write_buf, params.initial_fen, params.moves);
         let _ = writeln!(
@@ -280,7 +274,15 @@ impl UciEngine {
             "go wtime {} btime {} winc {} binc {}",
             params.wtime_ms, params.btime_ms, params.winc_ms, params.binc_ms
         );
-        self.run_search_from_write_buf().await
+        self.flush_search_cmd().await
+    }
+
+    /// Sends UCI `stop` immediately so the engine halts search and emits `bestmove`.
+    pub async fn send_stop(&mut self) -> Result<()> {
+        debug!("[{}] UCI -> stop", self.tag);
+        self.stdin.write_all(b"stop\n").await?;
+        self.stdin.flush().await?;
+        Ok(())
     }
 
     pub async fn best_move_movetime(
@@ -292,31 +294,33 @@ impl UciEngine {
         self.write_buf.clear();
         write_position_cmd(&mut self.write_buf, initial_fen, moves);
         let _ = writeln!(self.write_buf, "go movetime {movetime_ms}");
-        self.run_search_from_write_buf().await
+        self.flush_search_cmd().await?;
+        self.wait_for_bestmove().await
     }
 
-    async fn run_search_from_write_buf(&mut self) -> Result<SearchResult> {
+    async fn flush_search_cmd(&mut self) -> Result<()> {
         debug!("[{}] UCI -> {}", self.tag, self.write_buf.trim_end());
-        // Single batched write+flush directly from reused buffer (zero heap allocations)
         self.stdin.write_all(self.write_buf.as_bytes()).await?;
         self.stdin.flush().await?;
-
         self.last_raw_info.clear();
+        Ok(())
+    }
 
+    /// Cancel-safe wait for `bestmove` after `start_search`.
+    /// Safe to poll inside `tokio::select!` alongside game-stream events or timers.
+    pub async fn wait_for_bestmove(&mut self) -> Result<SearchResult> {
         loop {
-            self.read_buf.clear();
             let read_res =
-                tokio::time::timeout(Duration::from_secs(600), self.stdout.read_line(&mut self.read_buf))
-                    .await;
-            let n = match read_res {
-                Ok(Ok(n)) => n,
+                tokio::time::timeout(Duration::from_secs(600), self.stdout_lines.next_line()).await;
+            let maybe_line = match read_res {
+                Ok(Ok(l)) => l,
                 Ok(Err(e)) => return Err(e.into()),
                 Err(_) => {
                     let ctx = self.write_buf.trim_end().replace('\n', " | ");
                     bail!("[{}] Timed out waiting for UCI engine after: {ctx}", self.tag);
                 }
             };
-            if n == 0 {
+            let Some(raw) = maybe_line else {
                 let ctx = self.write_buf.trim_end().replace('\n', " | ");
                 let status_desc = self.describe_exit_status().await;
                 error!(
@@ -324,8 +328,8 @@ impl UciEngine {
                     self.tag
                 );
                 bail!("UCI engine exited unexpectedly ({status_desc})");
-            }
-            let line = self.read_buf.trim();
+            };
+            let line = raw.trim();
             if line.starts_with("info ") && (line.contains(" score ") || line.contains(" pv ")) {
                 self.last_raw_info.clear();
                 self.last_raw_info.push_str(line);

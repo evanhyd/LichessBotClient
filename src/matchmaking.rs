@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
-const CHALLENGE_EXPIRE_SECS: u64 = 10;
+const CHALLENGE_EXPIRE_SECS: u64 = 5;
 const DECLINE_COOLDOWN_SECS: u64 = 4 * 60 * 60; // 4 hours
 
 /// Fine-grained decline filter key:
@@ -205,27 +205,33 @@ impl Matchmaker {
             return;
         }
 
-        // Batch-check /api/users/status to skip bots currently busy in a game
+        // Batch-check /api/users/status: prefer idle bots, fall back to busy bots if none are idle
         let names: Vec<&str> = candidates.iter().map(|(b, _)| b.username.as_str()).collect();
-        let idle_candidates: Vec<(&OnlineBot, i32)> = match api.get_playing_users(&names).await {
-            Ok(playing_set) => candidates
-                .into_iter()
-                .filter(|(b, _)| !playing_set.contains(&b.username.to_lowercase()))
-                .collect(),
+        let pool: Vec<(&OnlineBot, i32)> = match api.get_playing_users(&names).await {
+            Ok(playing_set) => {
+                let idle: Vec<(&OnlineBot, i32)> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|(b, _)| !playing_set.contains(&b.username.to_lowercase()))
+                    .collect();
+                if idle.is_empty() {
+                    info!(
+                        "All suitable bots for {category} in [{min_rating}, {max_rating}] are in a game; falling back to busy bot."
+                    );
+                    candidates
+                } else {
+                    idle
+                }
+            }
             Err(e) => {
                 warn!("Could not check busy bot status (proceeding anyway): {e:#}");
                 candidates
             }
         };
 
-        if idle_candidates.is_empty() {
-            info!("All suitable online bots for {category} in [{min_rating}, {max_rating}] are currently in a game.");
-            return;
-        }
-
         let target_my_rating = my_rating.unwrap_or((min_rating + max_rating) / 2);
         let (chosen, chosen_rating) = select_weighted_candidate(
-            &idle_candidates,
+            &pool,
             pref,
             min_rating,
             max_rating,
