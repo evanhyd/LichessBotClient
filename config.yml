@@ -38,12 +38,17 @@ games:
   # Outgoing bot matchmaking
   auto_matchmaking: true           # Overridden by start-matchmaking.cmd / start-human-matchmaking.cmd
   seek_during_games: true          # Allow seeking a bot while playing a human (respects reserved_for_humans)
-  seek_interval_mins: 1            # Minutes between outgoing matchmaking seeks
-  rating_preference: "same"        # "lower" (near min), "same" (near my ELO), "higher" (near max), or "none"
+  rating_preference: "none"        # "lower" (near min), "same" (near my ELO), "higher" (near max), or "none"
   speed_distribution:              # Percentage weights for outgoing matchmaking
-    bullet: 42
-    blitz: 42
-    rapid: 16
+    bullet: 40
+    blitz: 40
+    rapid: 15
+    classical: 5
+  matchmaking_time_controls:       # "min+inc" presets per speed (base in minutes, inc in seconds)
+    bullet: ["1+1", "1+2", "1+3", "2+1", "2+2", "2+3"]
+    blitz: ["3+1", "3+2", "3+3", "5+1", "5+2", "5+3"]
+    rapid: ["10+5", "10+10", "15+10"]
+    classical: ["15+15", "20+10", "20+15"]
 
   block_list: []
   allow_list: []

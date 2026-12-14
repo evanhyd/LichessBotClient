@@ -148,7 +148,7 @@ pub async fn play_game(
     shared_cfg: SharedConfig,
     my_id: String,
     my_username: String,
-    opp_kind_tx: mpsc::Sender<(String, bool)>,
+    opp_info_tx: mpsc::Sender<(String, String, bool)>,
 ) {
     let game_url = format!("{}{game_id}", shared_cfg.get().url);
     let mut recorder: Option<GameRecorder> = None;
@@ -159,7 +159,7 @@ pub async fn play_game(
         &shared_cfg,
         &my_id,
         &my_username,
-        &opp_kind_tx,
+        &opp_info_tx,
         &mut recorder,
     )
     .await
@@ -185,7 +185,7 @@ async fn play_game_inner(
     shared_cfg: &SharedConfig,
     my_id: &str,
     my_username: &str,
-    opp_kind_tx: &mpsc::Sender<(String, bool)>,
+    opp_info_tx: &mpsc::Sender<(String, String, bool)>,
     recorder: &mut Option<GameRecorder>,
 ) -> Result<()> {
     let mut engine: Option<UciEngine> = None;
@@ -247,10 +247,10 @@ async fn play_game_inner(
 
                     is_white = white.id.eq_ignore_ascii_case(my_id);
                     let opp_is_bot = if is_white { black.is_bot() } else { white.is_bot() };
-                    let _ = opp_kind_tx.try_send((game_id.to_string(), opp_is_bot));
                     let white_name = if white.name.is_empty() { "Anonymous" } else { &white.name };
                     let black_name = if black.name.is_empty() { "Anonymous" } else { &black.name };
                     opponent_name = if is_white { black_name.to_string() } else { white_name.to_string() };
+                    let _ = opp_info_tx.try_send((game_id.to_string(), opponent_name.clone(), opp_is_bot));
                     initial_fen = fen;
 
                     if recorder.is_none() {

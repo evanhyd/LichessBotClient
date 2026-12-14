@@ -1,105 +1,138 @@
 use crate::api::{ApiError, LichessClient};
-use crate::config::{GamesConfig, SpeedDistribution};
+use crate::config::{GamesConfig, MatchmakingTimeControls, SpeedDistribution};
 use crate::models::{OnlineBot, UserProfile};
 use rand::Rng;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
-const CHALLENGE_EXPIRE_SECS: u64 = 5;
-const DECLINE_COOLDOWN_SECS: u64 = 4 * 60 * 60; // 4 hours
+const CHALLENGE_EXPIRE_SECS: u64 = 10;
+const DECLINE_COOLDOWN_SECS: u64 = 4 * 60 * 60; // 4 hours for hard declines
+const LATER_COOLDOWN_SECS: u64 = 5 * 60; // 5 minutes for "later" / unanswered timeout
+const RECENT_OPPONENT_COOLDOWN_SECS: u64 = 15 * 60; // 15 minutes deprioritization for recent opponents
+const RETRY_DELAY_SECS: u64 = 5; // Minimum pause between outgoing challenge attempts
+const EMPTY_POOL_RETRY_SECS: u64 = 30; // Pause when no suitable bots are online
+const RECONNECT_GRACE_SECS: u64 = 15; // Grace period on startup/reconnect so ongoing games sync first
 
 /// Fine-grained decline filter key:
-/// - `(username, Some(speed))` blocks only that time control category (e.g. "bullet") for 4 hours.
-/// - `(username, None)` blocks all time controls for that bot (e.g. `nobot`, `rated`, `bot.vsBot.day`).
+/// - `(username, Some("base+inc"))` blocks only that exact time control (e.g. `"60+1"`, `"180+2"`).
+/// - `(username, None)` blocks all time controls for that bot (e.g. `nobot`, `rated`, `later`, `bot.vsBot.day`).
 type DeclineKey = (String, Option<String>);
 
 pub struct Matchmaker {
     pending_challenge_id: Option<String>,
+    pending_opponent: Option<String>,
     pending_since: Option<Instant>,
-    last_attempt: Option<Instant>,
+    next_attempt_at: Instant,
     rate_limit_until: Option<Instant>,
     declined_until: HashMap<DeclineKey, Instant>,
+    recent_opponents: HashMap<String, Instant>,
 }
 
 impl Matchmaker {
     pub fn new() -> Self {
         Self {
             pending_challenge_id: None,
+            pending_opponent: None,
             pending_since: None,
-            // Defer initial matchmaking by seek_interval_mins so Lichess can deliver ongoing games first
-            last_attempt: Some(Instant::now()),
+            // Brief startup grace period so Lichess can deliver any ongoing games first
+            next_attempt_at: Instant::now() + Duration::from_secs(RECONNECT_GRACE_SECS),
             rate_limit_until: None,
             declined_until: HashMap::new(),
+            recent_opponents: HashMap::new(),
         }
     }
 
     /// Defers the next outgoing matchmaking attempt after a startup or event-stream reconnect.
     pub fn defer_after_reconnect(&mut self) {
-        self.last_attempt = Some(Instant::now());
+        self.next_attempt_at = Instant::now() + Duration::from_secs(RECONNECT_GRACE_SECS);
     }
 
     pub fn has_pending(&self) -> bool {
         self.pending_challenge_id.is_some()
     }
 
-    /// Returns `true` if `game_id` matched our pending outgoing matchmaking challenge (which is always a BOT).
-    pub fn on_challenge_accepted(&mut self, game_id: &str) -> bool {
+    /// Returns `Some(opponent_name)` if `game_id` matched our pending outgoing matchmaking challenge (always a BOT).
+    pub fn on_challenge_accepted(&mut self, game_id: &str) -> Option<String> {
         if self.pending_challenge_id.as_deref() == Some(game_id) {
             self.pending_challenge_id = None;
             self.pending_since = None;
-            return true;
+            return Some(self.pending_opponent.take().unwrap_or_default());
         }
-        false
+        None
     }
 
-    /// Records a declined outgoing challenge for 4 hours.
-    /// Time-control or generic declines only block that specific speed category (`bullet`/`blitz`/`rapid`/`classical`),
-    /// while bot-wide declines (`nobot`, `rated`, `casual`, `variant`, `onlybot`) block all speeds.
+    /// Records a declined outgoing challenge:
+    /// - `"later"` -> 5-minute bot-wide cooldown (opponent's queue is temporarily full).
+    /// - `"nobot"`, `"rated"`, `"casual"`, `"variant"`, `"onlybot"` -> 4-hour bot-wide cooldown.
+    /// - Other / time-control declines -> 4-hour cooldown for that exact `base+inc` pair only.
     pub fn on_challenge_declined(
         &mut self,
         challenge_id: &str,
         opponent: &str,
-        speed: &str,
+        tc_key: Option<&str>,
         reason_key: Option<&str>,
     ) {
         if self.pending_challenge_id.as_deref() == Some(challenge_id) {
             self.pending_challenge_id = None;
+            self.pending_opponent = None;
             self.pending_since = None;
+            self.next_attempt_at = Instant::now() + Duration::from_secs(RETRY_DELAY_SECS);
         }
         let reason_lower = reason_key.map(str::to_ascii_lowercase);
-        let bot_wide = matches!(
-            reason_lower.as_deref(),
-            Some("nobot" | "rated" | "casual" | "variant" | "onlybot")
-        );
-        let key: DeclineKey = if bot_wide || speed.is_empty() {
+        let is_later = reason_lower.as_deref() == Some("later");
+        let bot_wide = is_later
+            || matches!(
+                reason_lower.as_deref(),
+                Some("nobot" | "rated" | "casual" | "variant" | "onlybot")
+            );
+        let key: DeclineKey = if bot_wide {
             (opponent.to_lowercase(), None)
         } else {
-            (opponent.to_lowercase(), Some(speed.to_lowercase()))
+            (opponent.to_lowercase(), tc_key.filter(|s| !s.is_empty()).map(str::to_string))
+        };
+        let cooldown_secs = if is_later {
+            LATER_COOLDOWN_SECS
+        } else {
+            DECLINE_COOLDOWN_SECS
         };
         let scope = key.1.as_deref().unwrap_or("all");
+        let dur_label = if cooldown_secs >= 3600 {
+            format!("{}h", cooldown_secs / 3600)
+        } else {
+            format!("{}m", cooldown_secs / 60)
+        };
         info!(
-            "Cooldown: skipping {} for [{scope}] for {}h (reason: {})",
+            "Cooldown: skipping {} for [{scope}] for {dur_label} (reason: {})",
             opponent,
-            DECLINE_COOLDOWN_SECS / 3600,
             reason_key.unwrap_or("generic")
         );
-        self.declined_until.insert(
-            key,
-            Instant::now() + Duration::from_secs(DECLINE_COOLDOWN_SECS),
-        );
+        self.declined_until
+            .insert(key, Instant::now() + Duration::from_secs(cooldown_secs));
     }
 
-    pub fn on_game_finished(&mut self) {
-        self.last_attempt = Some(Instant::now());
+    pub fn on_game_finished(&mut self, opponent: Option<&str>) {
+        if let Some(name) = opponent {
+            if !name.is_empty() {
+                self.recent_opponents.insert(
+                    name.to_lowercase(),
+                    Instant::now() + Duration::from_secs(RECENT_OPPONENT_COOLDOWN_SECS),
+                );
+            }
+        }
+        self.next_attempt_at = Instant::now() + Duration::from_secs(RETRY_DELAY_SECS);
     }
 
-    fn is_on_cooldown(&self, username: &str, category: &str) -> bool {
+    fn is_on_cooldown(&self, username: &str, tc_key: &str) -> bool {
         let lower = username.to_lowercase();
         self.declined_until.contains_key(&(lower.clone(), None))
             || self
                 .declined_until
-                .contains_key(&(lower, Some(category.to_lowercase())))
+                .contains_key(&(lower, Some(tc_key.to_string())))
+    }
+
+    fn is_recent_opponent(&self, username: &str) -> bool {
+        self.recent_opponents.contains_key(&username.to_lowercase())
     }
 
     /// Periodic tick: cancels expired outgoing challenges and seeks a new bot opponent if eligible.
@@ -115,16 +148,26 @@ impl Matchmaker {
             return;
         }
 
-        // Cancel expired pending challenge
+        // Cancel expired pending challenge and put unresponsive bot on a 5m cooldown
         if let (Some(cid), Some(since)) = (&self.pending_challenge_id, self.pending_since) {
             if since.elapsed() >= Duration::from_secs(CHALLENGE_EXPIRE_SECS) {
                 info!("Outgoing challenge {cid} expired after {CHALLENGE_EXPIRE_SECS}s, cancelling.");
                 api.cancel_challenge(cid).await;
+                if let Some(opp) = self.pending_opponent.take() {
+                    info!(
+                        "Cooldown: skipping {opp} for [all] for {}m (reason: no response)",
+                        LATER_COOLDOWN_SECS / 60
+                    );
+                    self.declined_until.insert(
+                        (opp.to_lowercase(), None),
+                        Instant::now() + Duration::from_secs(LATER_COOLDOWN_SECS),
+                    );
+                }
                 self.pending_challenge_id = None;
                 self.pending_since = None;
-            } else {
-                return;
+                self.next_attempt_at = Instant::now() + Duration::from_secs(RETRY_DELAY_SECS);
             }
+            return;
         }
 
         if let Some(until) = self.rate_limit_until {
@@ -143,20 +186,19 @@ impl Matchmaker {
             return;
         }
 
-        let timeout = Duration::from_secs(cfg.seek_interval_mins.max(1) * 60);
-        if let Some(last) = self.last_attempt {
-            if last.elapsed() < timeout {
-                return;
-            }
+        if Instant::now() < self.next_attempt_at {
+            return;
         }
 
-        self.last_attempt = Some(Instant::now());
+        self.next_attempt_at = Instant::now() + Duration::from_secs(RETRY_DELAY_SECS);
         let variant = cfg
             .variants
             .first()
             .map(String::as_str)
             .unwrap_or("standard");
-        let (base_secs, inc_secs) = choose_time_control(&cfg.speed_distribution);
+        let (base_secs, inc_secs) =
+            choose_time_control(&cfg.speed_distribution, &cfg.matchmaking_time_controls);
+        let tc_key = format!("{base_secs}+{inc_secs}");
         let category = game_category(variant, base_secs, inc_secs);
 
         let my_rating = profile.rating_for(category);
@@ -172,18 +214,20 @@ impl Matchmaker {
             Ok(bots) => bots,
             Err(e) => {
                 warn!("Failed to fetch online bots: {e:#}");
+                self.next_attempt_at = Instant::now() + Duration::from_secs(EMPTY_POOL_RETRY_SECS);
                 return;
             }
         };
 
         let now = Instant::now();
         self.declined_until.retain(|_, &mut exp| exp > now);
+        self.recent_opponents.retain(|_, &mut exp| exp > now);
 
         let candidates: Vec<(&OnlineBot, i32)> = online_bots
             .iter()
             .filter_map(|b| {
                 if b.username.eq_ignore_ascii_case(&profile.username)
-                    || self.is_on_cooldown(&b.username, category)
+                    || self.is_on_cooldown(&b.username, &tc_key)
                     || cfg
                         .block_list
                         .iter()
@@ -202,14 +246,30 @@ impl Matchmaker {
 
         if candidates.is_empty() {
             info!("No suitable online bots found for {category} in [{min_rating}, {max_rating}].");
+            self.next_attempt_at = Instant::now() + Duration::from_secs(EMPTY_POOL_RETRY_SECS);
             return;
         }
 
+        // Deprioritize opponents played in the last 15m: only fall back to them if no fresh bots exist
+        let fresh_candidates: Vec<(&OnlineBot, i32)> = candidates
+            .iter()
+            .copied()
+            .filter(|(b, _)| !self.is_recent_opponent(&b.username))
+            .collect();
+        let active_candidates = if fresh_candidates.is_empty() {
+            info!(
+                "All suitable bots for {category} in [{min_rating}, {max_rating}] were played recently; allowing rematch."
+            );
+            candidates
+        } else {
+            fresh_candidates
+        };
+
         // Batch-check /api/users/status: prefer idle bots, fall back to busy bots if none are idle
-        let names: Vec<&str> = candidates.iter().map(|(b, _)| b.username.as_str()).collect();
+        let names: Vec<&str> = active_candidates.iter().map(|(b, _)| b.username.as_str()).collect();
         let pool: Vec<(&OnlineBot, i32)> = match api.get_playing_users(&names).await {
             Ok(playing_set) => {
-                let idle: Vec<(&OnlineBot, i32)> = candidates
+                let idle: Vec<(&OnlineBot, i32)> = active_candidates
                     .iter()
                     .copied()
                     .filter(|(b, _)| !playing_set.contains(&b.username.to_lowercase()))
@@ -218,14 +278,14 @@ impl Matchmaker {
                     info!(
                         "All suitable bots for {category} in [{min_rating}, {max_rating}] are in a game; falling back to busy bot."
                     );
-                    candidates
+                    active_candidates
                 } else {
                     idle
                 }
             }
             Err(e) => {
                 warn!("Could not check busy bot status (proceeding anyway): {e:#}");
-                candidates
+                active_candidates
             }
         };
 
@@ -254,6 +314,7 @@ impl Matchmaker {
             Ok(cid) => {
                 info!("Created outgoing challenge {cid} against {}", chosen.username);
                 self.pending_challenge_id = Some(cid);
+                self.pending_opponent = Some(chosen.username.clone());
                 self.pending_since = Some(Instant::now());
             }
             Err(ApiError::RateLimited { retry_after }) => {
@@ -266,7 +327,7 @@ impl Matchmaker {
                 let key = if err_msg.contains("bot.vsBot.day") {
                     (chosen.username.to_lowercase(), None)
                 } else {
-                    (chosen.username.to_lowercase(), Some(category.to_string()))
+                    (chosen.username.to_lowercase(), Some(tc_key))
                 };
                 self.declined_until.insert(
                     key,
@@ -333,9 +394,28 @@ fn select_weighted_candidate<'a>(
     candidates[candidates.len() - 1]
 }
 
-pub fn choose_time_control(dist: &SpeedDistribution) -> (u64, u64) {
+pub fn parse_tc_preset(preset: &str) -> Option<(u64, u64)> {
+    let (base_str, inc_str) = preset.trim().split_once('+')?;
+    let base_mins: f64 = base_str.trim().parse().ok()?;
+    let inc_secs: u64 = inc_str.trim().parse().ok()?;
+    if !base_mins.is_finite() || base_mins <= 0.0 {
+        return None;
+    }
+    Some(((base_mins * 60.0).round() as u64, inc_secs))
+}
+
+fn pick_from_presets(presets: &[String], fallback: &[(u64, u64)], rng: &mut impl Rng) -> (u64, u64) {
+    let parsed: Vec<(u64, u64)> = presets.iter().filter_map(|s| parse_tc_preset(s)).collect();
+    if !parsed.is_empty() {
+        parsed[rng.random_range(0..parsed.len())]
+    } else {
+        fallback[rng.random_range(0..fallback.len())]
+    }
+}
+
+pub fn choose_time_control(dist: &SpeedDistribution, tcs: &MatchmakingTimeControls) -> (u64, u64) {
     let mut rng = rand::rng();
-    let total = dist.bullet + dist.blitz + dist.rapid;
+    let total = dist.bullet + dist.blitz + dist.rapid + dist.classical;
     let roll = if total == 0 {
         0
     } else {
@@ -343,18 +423,17 @@ pub fn choose_time_control(dist: &SpeedDistribution) -> (u64, u64) {
     };
 
     if roll < dist.bullet {
-        const BULLET: &[(u64, u64)] = &[(60, 1), (60, 2), (120, 1)];
-        BULLET[rng.random_range(0..BULLET.len())]
+        const FALLBACK: &[(u64, u64)] = &[(60, 1), (120, 1)];
+        pick_from_presets(&tcs.bullet, FALLBACK, &mut rng)
     } else if roll < dist.bullet + dist.blitz {
-        const BLITZ: &[(u64, u64)] = &[(180, 1), (180, 2), (180, 3), (300, 1), (300, 2), (300, 3)];
-        BLITZ[rng.random_range(0..BLITZ.len())]
+        const FALLBACK: &[(u64, u64)] = &[(180, 1), (180, 2), (300, 2), (300, 3)];
+        pick_from_presets(&tcs.blitz, FALLBACK, &mut rng)
+    } else if roll < dist.bullet + dist.blitz + dist.rapid {
+        const FALLBACK: &[(u64, u64)] = &[(600, 5), (600, 10), (900, 10)];
+        pick_from_presets(&tcs.rapid, FALLBACK, &mut rng)
     } else {
-        const RAPID_BASE: &[u64] = &[600, 720, 900, 1200];
-        const RAPID_INC: &[u64] = &[1, 5, 10, 15];
-        (
-            RAPID_BASE[rng.random_range(0..RAPID_BASE.len())],
-            RAPID_INC[rng.random_range(0..RAPID_INC.len())],
-        )
+        const FALLBACK: &[(u64, u64)] = &[(900, 15), (1200, 10), (1200, 15)];
+        pick_from_presets(&tcs.classical, FALLBACK, &mut rng)
     }
 }
 
@@ -387,20 +466,28 @@ mod tests {
 
     #[test]
     fn time_controls_always_have_increment_and_match_weights() {
-        let dist = SpeedDistribution { bullet: 40, blitz: 40, rapid: 20 };
-        let (mut bullet, mut blitz, mut rapid) = (0usize, 0usize, 0usize);
+        let dist = SpeedDistribution {
+            bullet: 40,
+            blitz: 40,
+            rapid: 15,
+            classical: 5,
+        };
+        let tcs = MatchmakingTimeControls::default();
+        let (mut bullet, mut blitz, mut rapid, mut classical) = (0usize, 0usize, 0usize, 0usize);
         for _ in 0..10_000 {
-            let (base, inc) = choose_time_control(&dist);
+            let (base, inc) = choose_time_control(&dist, &tcs);
             assert!(inc >= 1, "increment must be >= 1s");
             match game_category("standard", base, inc) {
                 "bullet" => bullet += 1,
                 "blitz" => blitz += 1,
-                _ => rapid += 1,
+                "rapid" => rapid += 1,
+                _ => classical += 1,
             }
         }
         assert!((3700..=4300).contains(&bullet), "bullet={bullet}");
         assert!((3700..=4300).contains(&blitz), "blitz={blitz}");
-        assert!((1700..=2300).contains(&rapid), "rapid={rapid}");
+        assert!((1200..=1800).contains(&rapid), "rapid={rapid}");
+        assert!((300..=700).contains(&classical), "classical={classical}");
     }
 
     #[test]
@@ -419,14 +506,14 @@ mod tests {
     #[test]
     fn fine_grained_decline_memory_is_per_time_control() {
         let mut mm = Matchmaker::new();
-        mm.on_challenge_declined("c1", "BotA", "bullet", Some("timeControl"));
-        assert!(mm.is_on_cooldown("BotA", "bullet"));
-        assert!(!mm.is_on_cooldown("BotA", "blitz"));
-        assert!(!mm.is_on_cooldown("BotA", "rapid"));
+        mm.on_challenge_declined("c1", "BotA", Some("60+1"), Some("timeControl"));
+        assert!(mm.is_on_cooldown("BotA", "60+1"));
+        assert!(!mm.is_on_cooldown("BotA", "60+2"));
+        assert!(!mm.is_on_cooldown("BotA", "180+2"));
 
-        mm.on_challenge_declined("c2", "BotB", "bullet", Some("nobot"));
-        assert!(mm.is_on_cooldown("BotB", "bullet"));
-        assert!(mm.is_on_cooldown("BotB", "blitz"));
-        assert!(mm.is_on_cooldown("BotB", "rapid"));
+        mm.on_challenge_declined("c2", "BotB", Some("60+1"), Some("nobot"));
+        assert!(mm.is_on_cooldown("BotB", "60+1"));
+        assert!(mm.is_on_cooldown("BotB", "180+2"));
+        assert!(mm.is_on_cooldown("BotB", "600+5"));
     }
 }

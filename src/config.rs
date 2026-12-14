@@ -97,12 +97,12 @@ pub struct GamesConfig {
     pub auto_matchmaking: bool,
     #[serde(default = "default_true")]
     pub seek_during_games: bool,
-    #[serde(default = "default_seek_interval")]
-    pub seek_interval_mins: u64,
     #[serde(default = "default_rating_preference")]
     pub rating_preference: String,
     #[serde(default)]
     pub speed_distribution: SpeedDistribution,
+    #[serde(default)]
+    pub matchmaking_time_controls: MatchmakingTimeControls,
 
     #[serde(default)]
     pub block_list: Vec<String>,
@@ -131,9 +131,9 @@ impl Default for GamesConfig {
             max_increment: default_max_increment(),
             auto_matchmaking: true,
             seek_during_games: true,
-            seek_interval_mins: default_seek_interval(),
             rating_preference: default_rating_preference(),
             speed_distribution: SpeedDistribution::default(),
+            matchmaking_time_controls: MatchmakingTimeControls::default(),
             block_list: Vec::new(),
             allow_list: Vec::new(),
         }
@@ -166,6 +166,8 @@ pub struct SpeedDistribution {
     pub blitz: u32,
     #[serde(default = "default_rapid_weight")]
     pub rapid: u32,
+    #[serde(default = "default_classical_weight")]
+    pub classical: u32,
 }
 
 impl Default for SpeedDistribution {
@@ -174,6 +176,30 @@ impl Default for SpeedDistribution {
             bullet: default_bullet_weight(),
             blitz: default_blitz_weight(),
             rapid: default_rapid_weight(),
+            classical: default_classical_weight(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MatchmakingTimeControls {
+    #[serde(default = "default_mm_bullet")]
+    pub bullet: Vec<String>,
+    #[serde(default = "default_mm_blitz")]
+    pub blitz: Vec<String>,
+    #[serde(default = "default_mm_rapid")]
+    pub rapid: Vec<String>,
+    #[serde(default = "default_mm_classical")]
+    pub classical: Vec<String>,
+}
+
+impl Default for MatchmakingTimeControls {
+    fn default() -> Self {
+        Self {
+            bullet: default_mm_bullet(),
+            blitz: default_mm_blitz(),
+            rapid: default_mm_rapid(),
+            classical: default_mm_classical(),
         }
     }
 }
@@ -320,11 +346,21 @@ fn default_max_increment() -> u64 { 20 }
 fn default_max_base() -> u64 { 2700 }
 fn default_bot_elo_range() -> Option<i32> { Some(100) }
 fn default_true() -> bool { true }
-fn default_seek_interval() -> u64 { 1 }
 fn default_rating_preference() -> String { "same".into() }
 fn default_bullet_weight() -> u32 { 40 }
 fn default_blitz_weight() -> u32 { 40 }
-fn default_rapid_weight() -> u32 { 20 }
+fn default_rapid_weight() -> u32 { 15 }
+fn default_classical_weight() -> u32 { 5 }
+fn default_mm_bullet() -> Vec<String> { vec!["1+1".into(), "2+1".into()] }
+fn default_mm_blitz() -> Vec<String> {
+    vec!["3+1".into(), "3+2".into(), "5+2".into(), "5+3".into()]
+}
+fn default_mm_rapid() -> Vec<String> {
+    vec!["10+5".into(), "10+10".into(), "15+10".into()]
+}
+fn default_mm_classical() -> Vec<String> {
+    vec!["15+15".into(), "20+10".into(), "20+15".into()]
+}
 fn default_variants() -> Vec<String> { vec!["standard".into()] }
 fn default_time_controls() -> Vec<String> {
     vec!["bullet".into(), "blitz".into(), "rapid".into(), "classical".into()]

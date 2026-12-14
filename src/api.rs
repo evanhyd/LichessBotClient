@@ -260,8 +260,8 @@ impl LichessClient {
     pub async fn get_online_bots(&self) -> Result<Vec<OnlineBot>> {
         let resp = self
             .client
-            .get(self.url("/api/bot/online"))
-            .timeout(Duration::from_secs(15))
+            .get(self.url("/api/bot/online?nb=1000"))
+            .timeout(Duration::from_secs(20))
             .send()
             .await
             .context("Failed to fetch /api/bot/online")?;

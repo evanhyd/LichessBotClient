@@ -182,6 +182,13 @@ impl Challenge {
     pub fn dest_user_rating(&self) -> Option<i32> {
         self.dest_user.as_ref().and_then(|p| p.rating)
     }
+
+    pub fn time_control_key(&self) -> Option<String> {
+        match (self.time_control.limit, self.time_control.increment) {
+            (Some(base), Some(inc)) => Some(format!("{base}+{inc}")),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

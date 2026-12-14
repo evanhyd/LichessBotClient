@@ -208,7 +208,7 @@ async fn run_bot(config_path: &PathBuf, overrides: CliOverrides, puzzle_only: bo
     let mut started_game_ids: HashSet<String> = HashSet::new();
     let mut matchmaker = Matchmaker::new();
     let (game_done_tx, mut game_done_rx) = mpsc::channel::<String>(32);
-    let (opp_kind_tx, mut opp_kind_rx) = mpsc::channel::<(String, bool)>(32);
+    let (opp_info_tx, mut opp_info_rx) = mpsc::channel::<(String, String, bool)>(32);
 
     let mut mm_interval = tokio::time::interval(Duration::from_secs(2));
     mm_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -268,16 +268,19 @@ async fn run_bot(config_path: &PathBuf, overrides: CliOverrides, puzzle_only: bo
                 }
 
                 Some(done_id) = game_done_rx.recv() => {
-                    active_games.remove(&done_id);
+                    let finished = active_games.remove(&done_id);
                     started_game_ids.remove(&done_id);
-                    matchmaker.on_game_finished();
+                    matchmaker.on_game_finished(finished.as_ref().map(|g| g.opponent.as_str()));
                     if let Ok(fresh) = api.get_profile().await {
                         profile = fresh;
                     }
                 }
 
-                Some((gid, opp_is_bot)) = opp_kind_rx.recv() => {
+                Some((gid, opp_name, opp_is_bot)) = opp_info_rx.recv() => {
                     if let Some(entry) = active_games.get_mut(&gid) {
+                        if !opp_name.is_empty() {
+                            entry.opponent = opp_name;
+                        }
                         entry.is_bot = opp_is_bot;
                     }
                 }
@@ -351,10 +354,11 @@ async fn run_bot(config_path: &PathBuf, overrides: CliOverrides, puzzle_only: bo
                             );
                             // Only put the opponent on cooldown if WE sent this challenge
                             if challenge.challenger_name().eq_ignore_ascii_case(&profile.username) {
+                                let tc_key = challenge.time_control_key();
                                 matchmaker.on_challenge_declined(
                                     &challenge.id,
                                     dest,
-                                    &challenge.speed,
+                                    tc_key.as_deref(),
                                     challenge.decline_reason_key.as_deref(),
                                 );
                             }
@@ -368,7 +372,8 @@ async fn run_bot(config_path: &PathBuf, overrides: CliOverrides, puzzle_only: bo
                                 continue;
                             }
                             started_game_ids.insert(gid.clone());
-                            let was_outgoing_bot = matchmaker.on_challenge_accepted(&gid);
+                            let outgoing_opp = matchmaker.on_challenge_accepted(&gid);
+                            let was_outgoing_bot = outgoing_opp.is_some();
 
                             let (opp_name, opp_is_bot) = known_challenge_opponents
                                 .remove(&gid)
@@ -377,6 +382,8 @@ async fn run_bot(config_path: &PathBuf, overrides: CliOverrides, puzzle_only: bo
                                         .opponent
                                         .as_ref()
                                         .and_then(|o| o.username.clone())
+                                        .filter(|s| !s.is_empty())
+                                        .or(outgoing_opp)
                                         .unwrap_or_default();
                                     let is_bot_title = game
                                         .opponent
@@ -401,10 +408,10 @@ async fn run_bot(config_path: &PathBuf, overrides: CliOverrides, puzzle_only: bo
                             let my_id = profile.id.clone();
                             let my_name = profile.username.clone();
                             let done_tx = game_done_tx.clone();
-                            let kind_tx = opp_kind_tx.clone();
+                            let info_tx = opp_info_tx.clone();
 
                             tokio::spawn(async move {
-                                game::play_game(gid.clone(), api_clone, cfg_clone, my_id, my_name, kind_tx).await;
+                                game::play_game(gid.clone(), api_clone, cfg_clone, my_id, my_name, info_tx).await;
                                 let _ = done_tx.send(gid).await;
                             });
                         }

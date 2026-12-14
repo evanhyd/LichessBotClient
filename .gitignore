@@ -24,4 +24,5 @@ rustc-ice-*.txt
 #.idea/
 
 /engines
+/puzzles
 /logs
